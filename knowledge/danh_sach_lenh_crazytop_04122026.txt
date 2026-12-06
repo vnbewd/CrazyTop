@@ -1,0 +1,43 @@
+=== DANH SÁCH LỆNH & CHỐT PHIÊN LÀM VIỆC CRAZYTOP (04/12/2026) ===
+Thư mục dự án: D:\JARVIS_AI
+
+1. KHỞI ĐỘNG TRỢ LÝ ĐIỀU PHỐI (brain.py)
+   .\venv\Scripts\python.exe brain.py
+
+2. CÁC LỆNH TỰ NHIÊN TRONG brain.py
+- Tham gia nhóm từ danh sách có sẵn trên Cốc Cốc (tự động bỏ qua nhóm đã tham gia):
+  tham gia 10 nhóm trong danh sách có sẵn trên cốc cốc bỏ qua nhóm đã tham gia
+  tham gia 100 nhóm trong danh sách có sẵn trên cốc cốc bỏ qua nhóm đã tham gia
+
+- Tìm nhóm chưa tham gia theo từ khóa (ví dụ: bất động sản):
+  tìm 20 nhóm bất động sản chưa tham gia trên chrome
+  tìm 20 nhóm bất động sản chưa tham gia trên coccoc
+
+- Tìm và tự tham gia luôn theo từ khóa:
+  tìm 10 nhóm bất động sản chưa tham gia trên coccoc tự tham gia
+
+- Quét danh sách nhóm đã tham gia:
+  lấy danh sách nhóm đã tham gia trên chrome
+  lấy danh sách nhóm đã tham gia trên coccoc
+
+- Đăng bài Facebook (hỗ trợ chia tải 50/50 nếu có groups_chrome.txt và groups_coccoc.txt):
+  đăng bài 10 nhóm với nội dung "Nội dung bài đăng..."
+
+3. LỆNH CHẠY TRỰC TIẾP QUA CLI (KHÔNG QUA brain.py)
+- Cốc Cốc tự tham gia từ file có sẵn (ưu tiên unjoined_coccoc.txt, nếu chưa có sẽ tự đọc unjoined_groups.txt) và bỏ qua nhóm đã tham gia:
+  .\venv\Scripts\python.exe modules\find_unjoined_groups.py --browser coccoc --limit 100 --from-file --auto-join --skip-joined
+
+- Chrome tự tham gia từ file có sẵn:
+  .\venv\Scripts\python.exe modules\find_unjoined_groups.py --browser chrome --limit 100 --from-file --auto-join --skip-joined
+
+4. QUY TẮC FILE DỮ LIỆU QUAN TRỌNG
+- unjoined_groups.txt : Danh sách nhóm chưa tham gia dùng chung (fallback khi chưa có file riêng).
+- unjoined_coccoc.txt / unjoined_chrome.txt : Danh sách nhóm chưa tham gia riêng từng trình duyệt.
+- joined_coccoc.txt / joined_chrome.txt / joined_groups.txt : Danh sách nhóm đã tham gia (dùng để đối chiếu bỏ qua).
+- clean_coccoc.txt / clean_chrome.txt : Danh sách nhóm sạch sau khi lọc trùng & từ khóa qua merge_groups.py.
+
+5. CẬP NHẬT ĐÃ CHỐT TRONG PHIÊN 04/12/2026
+- Sửa brain.py (detect_intent): Ưu tiên nhận diện [FIND_UNJOINED] khi có từ "tham gia", "danh sách có sẵn", "bỏ qua nhóm đã tham gia" (tránh bắt nhầm sang [FIND_JOINED]).
+- Sửa modules/find_unjoined_groups.py:
+  + Bổ sung cơ chế bỏ qua nhóm đã tham gia ở 3 tầng (file joined_*.txt, nhãn trên kết quả tìm kiếm, kiểm tra trực tiếp nút "Đã tham gia"/"Đã gửi yêu cầu" trên trang nhóm).
+  + Bổ sung fallback tự đọc unjoined_groups.txt nếu chưa có unjoined_<browser>.txt khi chạy --from-file.
