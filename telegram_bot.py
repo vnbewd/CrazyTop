@@ -18,6 +18,7 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 
 import requests
@@ -73,15 +74,15 @@ HELP_TEXT = (
     "/ca2 /chrome /coccoc : chạy file .bat tương ứng\n"
     "/trangthai : xem việc đang chạy và hàng chờ\n"
     "/dung : dừng khẩn cấp (bỏ hàng chờ, tắt việc đang chạy)\n"
-    "/update : đẩy file .py và đồng bộ HANDOFF với Drive\n"
+    "/update : đẩy file .py lên GitHub & đồng bộ HANDOFF/Drive\n"
     "/reset : xóa lịch sử trò chuyện tạm\n\n"
     "Lệnh Google Drive (tách riêng khỏi chat):\n"
     "/drive_tim <từ khóa> : tìm file trên Drive và lấy ID\n"
     "/drive_doc <file_id> : đọc nội dung file trên Drive\n"
     "/drive_xoa <file_id> : chuyển file vào Thùng rác (có nút xác nhận)\n\n"
-    "Nhắn \"chốt phiên\" : cập nhật chỉ mục FTS5, đẩy tri thức lên Drive & đồng bộ HANDOFF.\n"
+    'Nhắn "chốt phiên" : cập nhật chỉ mục FTS5, đẩy tri thức lên Drive, đồng bộ HANDOFF & đẩy GitHub.\n'
     "Nhắn tự nhiên (đăng bài, tìm nhóm...): bot tóm tắt và hỏi xác nhận bằng nút rồi mới chạy.\n"
-    "Dán 1 hoặc nhiều link Facebook/TikTok/YouTube (hoặc gửi file .txt chứa link): tải video. Thêm chữ \"nhạc\"/\"mp3\" để tách MP3.\n"
+    'Dán 1 hoặc nhiều link Facebook/TikTok/YouTube (hoặc gửi file .txt chứa link): tải video. Thêm chữ "nhạc"/"mp3" để tách MP3.\n'
     "nd 1: ... | nd 2: ... | nd 12: ... : sửa nội dung bài đăng (1=Chrome, 2=Cốc Cốc, 12=cả hai).\n"
     "Gửi ảnh (caption 1/2/12, mặc định 12): lưu vào thư mục ảnh đăng bài.\n"
     "Gửi file .txt (caption 1/2/12): lưu vào data của trình duyệt, bản cũ giữ thành .bak."
@@ -140,6 +141,53 @@ def is_chot_phien_command(text: str) -> bool:
     """Kiểm tra lệnh 'chốt phiên' (khớp chính xác hoặc mở đầu câu)."""
     cleaned = re.sub(r"[.!?,;:\s]+", " ", (text or "").strip().lower()).strip()
     return cleaned == "chốt phiên" or cleaned.startswith("chốt phiên ")
+
+
+def push_repo_to_github(py_exe: str, commit_prefix: str = "chore: chot phien") -> str:
+    """Stage toàn bộ thay đổi an toàn (theo .gitignore), commit nếu có đổi mới và push lên origin/main."""
+    try:
+        subprocess.run(["git", "add", "-A"], cwd=str(BASE_DIR), check=True, capture_output=True, text=True, timeout=60)
+        st = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=str(BASE_DIR),
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if st.stdout.strip():
+            msg = f"{commit_prefix} {datetime.now().strftime('%Y-%m-%d %H:%M')}"
+            subprocess.run(["git", "commit", "-m", msg], cwd=str(BASE_DIR), check=True, capture_output=True, text=True, timeout=60)
+            p_git = subprocess.run(
+                ["git", "push", "origin", "main"],
+                cwd=str(BASE_DIR),
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=False,
+            )
+            if p_git.returncode == 0:
+                return "GitHub: đã commit & push lên nhánh main."
+            err = config.redact((p_git.stderr or p_git.stdout or "").strip())
+            return f"GitHub push lỗi: {err[:220]}"
+
+        p_git = subprocess.run(
+            ["git", "push", "origin", "main"],
+            cwd=str(BASE_DIR),
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        if p_git.returncode == 0:
+            return "GitHub: không có thay đổi mới, nhánh main đã đồng bộ."
+        err = config.redact((p_git.stderr or p_git.stdout or "").strip())
+        return f"GitHub push lỗi: {err[:220]}"
+    except subprocess.CalledProcessError as exc:
+        err = config.redact((exc.stderr or exc.stdout or str(exc)).strip())
+        return f"GitHub lỗi: {err[:220]}"
+    except Exception as exc:
+        return f"GitHub lỗi: {config.redact(str(exc))[:220]}"
 
 
 # --------------------------------------------------------------------------- Telegram API
@@ -246,7 +294,7 @@ class Telegram:
 MAIN_MENU = [
     [("Chạy Chrome", "m:chrome"), ("Chạy Cốc Cốc", "m:coccoc"), ("Chạy Ca 2", "m:ca2")],
     [("Trạng thái", "m:status"), ("DỪNG KHẨN CẤP", "m:stop")],
-    [("Cập nhật Drive", "m:update"), ("Chốt phiên", "m:chotphien"), ("Hướng dẫn", "m:help")],
+    [("Cập nhật Drive/Git", "m:update"), ("Chốt phiên", "m:chotphien"), ("Hướng dẫn", "m:help")],
 ]
 
 
@@ -285,7 +333,7 @@ class CrazyTopBot:
                     {"command": "drive_xoa", "description": "Xóa file Drive vào Thùng rác"},
                     {"command": "trangthai", "description": "Xem việc đang chạy"},
                     {"command": "dung", "description": "Dừng khẩn cấp"},
-                    {"command": "update", "description": "Cập nhật Drive"},
+                    {"command": "update", "description": "Đẩy GitHub & đồng bộ Drive/HANDOFF"},
                     {"command": "help", "description": "Hướng dẫn"},
                 ],
             )
@@ -736,16 +784,26 @@ class CrazyTopBot:
         self.tg.send(chat_id, "\n".join(msg), [[("Đóng hết Chrome/Cốc Cốc", "cb:ask")]])
 
     def start_update(self, chat_id: int) -> None:
+        """Lệnh /update: đẩy file .py / đồng bộ HANDOFF với Drive và đẩy toàn bộ repo lên GitHub."""
         def _work() -> None:
             if not self.update_lock.acquire(blocking=False):
-                self.tg.send(chat_id, "Đang có một lệnh đồng bộ/cập nhật Drive khác chạy, đợi nó xong nhé.")
+                self.tg.send(chat_id, "Đang có một lệnh đồng bộ/cập nhật khác chạy, đợi nó xong nhé.")
                 return
             try:
-                from modules.update_drive import run_full_update
+                summary: list[str] = []
+                self.tg.send(chat_id, "Đang đồng bộ Drive/HANDOFF và đẩy toàn bộ lên GitHub...")
 
-                self.tg.send(chat_id, "Đang đẩy các file .py và đồng bộ HANDOFF với Google Drive...")
-                res = run_full_update()
-                self.tg.send(chat_id, res.get("message", "Đã hoàn tất lệnh /update."))
+                try:
+                    from modules.update_drive import run_full_update
+
+                    res = run_full_update()
+                    summary.append(f"- Drive/HANDOFF: {res.get('message', 'đã hoàn tất lệnh /update')}.")
+                except Exception as exc:
+                    log.exception("Lỗi phần Drive trong /update")
+                    summary.append(f"- Drive/HANDOFF lỗi: {config.redact(str(exc))}.")
+
+                summary.append(f"- {push_repo_to_github(self._python(), commit_prefix='chore: /update')}")
+                self.tg.send(chat_id, "Kết quả /update:\n" + "\n".join(summary))
             except Exception as exc:
                 log.exception("Lỗi /update")
                 self.tg.send(chat_id, f"/update lỗi: {config.redact(str(exc))}")
@@ -755,13 +813,13 @@ class CrazyTopBot:
         threading.Thread(target=_work, daemon=True).start()
 
     def start_chot_phien(self, chat_id: int) -> None:
-        """Lệnh 'chốt phiên': cập nhật FTS5 knowledge, đẩy knowledge lên Drive & đồng bộ HANDOFF."""
+        """Lệnh 'chốt phiên': cập nhật FTS5 knowledge, đẩy knowledge lên Drive, đồng bộ HANDOFF & đẩy GitHub."""
         def _work() -> None:
             if not self.update_lock.acquire(blocking=False):
-                self.tg.send(chat_id, "Đang có một tác vụ đồng bộ Drive chạy, đợi nó xong nhé.")
+                self.tg.send(chat_id, "Đang có một tác vụ đồng bộ đang chạy, đợi nó xong nhé.")
                 return
             try:
-                self.tg.send(chat_id, "Đang chốt phiên: cập nhật chỉ mục FTS5 và đồng bộ tri thức + HANDOFF lên Drive...")
+                self.tg.send(chat_id, "Đang chốt phiên: cập nhật chỉ mục FTS5, đồng bộ Drive + HANDOFF & đẩy GitHub...")
                 summary: list[str] = []
 
                 fts_res = sync_knowledge_index(force=False)
@@ -798,6 +856,7 @@ class CrazyTopBot:
                 except Exception as exc:
                     summary.append(f"- HANDOFF: lỗi ({config.redact(str(exc))}).")
 
+                summary.append(f"- {push_repo_to_github(self._python(), commit_prefix='chore: chot phien')}")
                 self.tg.send(chat_id, "Kết quả chốt phiên:\n" + "\n".join(summary))
             except Exception as exc:
                 log.exception("Lỗi chốt phiên")

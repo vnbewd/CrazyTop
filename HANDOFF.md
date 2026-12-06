@@ -122,7 +122,23 @@ Chốt Phiên Làm Việc CrazyTop - 06/12/2026 (Tối - Semantic Memory, Google
 - Đã thêm `drive_search`, `drive_read`, `drive_trash` vào `TOOLS` và `TOOL_SCHEMAS` trong `tools.py`.
 - Cập nhật `brain.py` để đồng bộ danh sách tool động từ `TOOLS` và truyền `confirm_callback` cho các thao tác cần xác nhận (`write_file`, `drive_trash`).
 
-# 5. Việc cần làm tiếp ở phiên sau (Thứ tự ưu tiên thực thi)
-1. Lưu đè `tools_full.txt` -> `D:\JARVIS_AI\tools.py`, `brain_full.txt` -> `D:\JARVIS_AI\brain.py` (UTF-8) và khởi động lại `telegram_bot.py`.
-2. Chạy lệnh rà soát/dọn file trùng trong `D:\JARVIS_AI\knowledge\` và dọn các bản trùng trên Google Drive qua `/drive_xoa <ID>` (có xác nhận chuyển vào Thùng rác).
-3. Kiểm thử gọi tool Drive trực tiếp bằng chat tự nhiên trên Telegram (qua `qwen2.5:3b`) và đối chiếu kết quả thực tế.
+---
+
+Chốt Phiên Làm Việc CrazyTop - 06/12/2026 (22:12 - GitHub Private, Dọn Lịch Sử & Tự Động Hóa /update)
+
+# 1. Thiết lập GitHub Private & Giữ 100% Thụt Dòng Cho AI
+- Xác định nguyên nhân file `.py` bị mất thụt dòng khi đọc qua công cụ trích xuất Drive là do bộ lọc `strip` khoảng trắng đầu dòng của trình đọc, không phải do `rclone` làm hỏng file.
+- Tạo repository Private `https://github.com/vnbewd/CrazyTop.git` trên GitHub, cập nhật `.gitignore` chặn `token_drive.json`, `*.token`, `credentials.json`, `client_secret*.json` và gỡ các file dữ liệu nhóm (`data/chrome/da_dang.txt`, `data/chrome/groups.txt`, `data/coccoc/groups.txt`, `merged_groups.txt`) khỏi chỉ mục Git (`git rm --cached`) mà vẫn giữ nguyên bản trên máy.
+- Đẩy thành công mã nguồn lên nhánh `main` của `vnbewd/CrazyTop` để Claude/AI đọc chuẩn thụt dòng mà không cần gửi lại toàn bộ file tốn token.
+
+# 2. Dọn `tools/rclone` Khỏi Lịch Sử Git
+- Thêm `tools/rclone/` vào `.gitignore`, commit thay đổi, chạy `git filter-branch` dọn `tools/rclone` khỏi lịch sử các nhánh và đẩy lại (`git push -u origin main --force`), đưa gói đẩy từ `48.06 MiB` xuống `17.19 MiB` (file `rclone.exe` thật trên `D:\JARVIS_AI` vẫn giữ nguyên).
+
+# 3. Nối Tự Động Đẩy GitHub Vào `/update` & `chốt phiên` (`telegram_bot.py`)
+- Thêm hàm `push_repo_to_github()` vào `telegram_bot.py` (`git add -A`, kiểm tra `git status --porcelain`, tự commit nếu có thay đổi và `git push origin main`).
+- Tích hợp `push_repo_to_github()` vào cả `start_update()` (`/update`) và `start_chot_phien()` (`chốt phiên`) để tự động đồng bộ Drive/HANDOFF song song với đẩy repo lên GitHub.
+
+# 4. Việc cần làm tiếp ở phiên sau (Thứ tự ưu tiên thực thi)
+1. Lưu đè bản `telegram_bot_updated.py` thành `D:\JARVIS_AI\telegram_bot.py` (cùng `tools_full.txt` -> `tools.py` và `brain_full.txt` -> `brain.py` nếu chưa lưu) và khởi động lại bot Telegram.
+2. Kiểm thử thực tế lệnh `/update` và `"chốt phiên"` trên Telegram để xác nhận cả Drive, HANDOFF và GitHub (`vnbewd/CrazyTop`) đều đồng bộ trơn tru.
+3. Rà soát/dọn file trùng trong `D:\JARVIS_AI\knowledge\` và dọn các bản trùng trên Google Drive qua `/drive_xoa <ID>` (có nút xác nhận).
