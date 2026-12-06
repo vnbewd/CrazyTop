@@ -37,3 +37,4 @@ client_secret*.json
 data/chrome/da_dang.txt
 data/chrome/groups.txt
 data/coccoc/groups.txt
+tools/rclone/
