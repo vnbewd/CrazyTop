@@ -1,0 +1,87 @@
+{
+  "version": "1.0.0",
+  "project": "CrazyTop",
+  "tools": [
+    {
+      "intent": "POST_FB",
+      "name": "Đăng bài nhóm Facebook",
+      "script": "modules/fb_poster.py",
+      "enabled": true,
+      "requires_confirmation": true,
+      "description": "Đăng bài viết/ảnh lên các nhóm Facebook theo danh sách có sẵn trên Chrome hoặc Cốc Cốc.",
+      "params": [
+        { "name": "--browser", "type": "string", "choices": ["chrome", "coccoc"], "default": "chrome", "description": "Trình duyệt sử dụng" },
+        { "name": "--groups-file", "type": "string", "default": "", "description": "Đường dẫn file danh sách nhóm" },
+        { "name": "--limit", "type": "int", "default": 50, "description": "Số bài tối đa chạy trong lượt" },
+        { "name": "--content", "type": "string", "default": "", "description": "Nội dung bài đăng ghi đè" },
+        { "name": "--keyword", "type": "string", "default": "", "description": "Từ khóa lọc nhóm phù hợp" }
+      ]
+    },
+    {
+      "intent": "FIND_JOINED",
+      "name": "Quét nhóm đã tham gia",
+      "script": "modules/find_joined_groups.py",
+      "enabled": true,
+      "requires_confirmation": true,
+      "description": "Quét danh sách các nhóm Facebook tài khoản đã tham gia và lưu ra file joined_<browser>.txt.",
+      "params": [
+        { "name": "--browser", "type": "string", "choices": ["chrome", "coccoc"], "default": "chrome", "description": "Trình duyệt sử dụng" },
+        { "name": "--limit", "type": "int", "default": 50, "description": "Số nhóm tối đa cần quét" },
+        { "name": "--keyword", "type": "string", "default": "", "description": "Từ khóa lọc nhóm" }
+      ]
+    },
+    {
+      "intent": "FIND_UNJOINED",
+      "name": "Tìm nhóm chưa tham gia & xin vào nhóm",
+      "script": "modules/find_unjoined_groups.py",
+      "enabled": true,
+      "requires_confirmation": true,
+      "description": "Tìm nhóm theo từ khóa, loại trừ nhóm đã tham gia, tùy chọn tự gửi yêu cầu tham gia.",
+      "params": [
+        { "name": "--browser", "type": "string", "choices": ["chrome", "coccoc"], "default": "chrome", "description": "Trình duyệt sử dụng" },
+        { "name": "--limit", "type": "int", "default": 20, "description": "Số nhóm mục tiêu" },
+        { "name": "--keyword", "type": "string", "default": "", "description": "Từ khóa tìm kiếm nhóm" },
+        { "name": "--from-file", "type": "flag", "default": false, "description": "Đọc từ file danh sách nhóm có sẵn" },
+        { "name": "--auto-join", "type": "flag", "default": false, "description": "Tự động bấm tham gia nhóm" },
+        { "name": "--skip-joined", "type": "flag", "default": true, "description": "Bỏ qua nhóm đã tham gia hoặc đã gửi yêu cầu" }
+      ]
+    },
+    {
+      "intent": "MERGE_GROUPS",
+      "name": "Gộp và lọc trùng danh sách nhóm",
+      "script": "modules/merge_groups.py",
+      "enabled": true,
+      "requires_confirmation": false,
+      "description": "Gộp các file danh sách nhóm, chuẩn hóa link, loại bỏ trùng lặp và lọc theo từ khóa.",
+      "params": [
+        { "name": "--inputs", "type": "string", "default": "", "description": "Danh sách file đầu vào" },
+        { "name": "--output", "type": "string", "default": "merged_groups.txt", "description": "File đầu ra sau khi lọc" },
+        { "name": "--keyword", "type": "string", "default": "", "description": "Từ khóa lọc chủ đề" }
+      ]
+    },
+    {
+      "intent": "SYNC_SPLIT_50_50",
+      "name": "Đồng bộ và chia đôi nhóm 50/50",
+      "script": "modules/sync_and_split_groups.py",
+      "enabled": true,
+      "requires_confirmation": true,
+      "description": "Đồng bộ danh sách nhóm và chia tải 50/50 giữa Chrome và Cốc Cốc.",
+      "params": [
+        { "name": "--no-join-coccoc", "type": "flag", "default": false, "description": "Không tự tham gia nhóm mới trên Cốc Cốc" },
+        { "name": "--join-limit", "type": "int", "default": 20, "description": "Giới hạn số nhóm tham gia" }
+      ]
+    },
+    {
+      "intent": "DOWNLOAD_VIDEO",
+      "name": "Tải video / tách nhạc",
+      "script": "modules/video_downloader.py",
+      "enabled": true,
+      "requires_confirmation": false,
+      "description": "Tải video hoặc tách âm thanh/nhạc từ link Facebook, TikTok, YouTube về thư mục downloads.",
+      "params": [
+        { "name": "--url", "type": "string", "default": "", "description": "Link video/nhạc cần tải" },
+        { "name": "--audio-only", "type": "flag", "default": false, "description": "Chỉ tách/tải phần âm thanh" }
+      ]
+    }
+  ]
+}

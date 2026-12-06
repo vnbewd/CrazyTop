@@ -17,6 +17,20 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:  # để chạy được cả bằng `python modules/fb_poster.py`
     sys.path.insert(0, str(ROOT_DIR))
 from modules.common import expand_keyword  # noqa: E402
+
+try:
+    from modules.post_verifier import record_post_verification
+except Exception:  # thiếu module hoặc SQLite lỗi thì bỏ qua thống kê, không làm hỏng việc đăng
+
+    def record_post_verification(group_url: str, status: str, detail: str = "") -> None:
+        return None
+
+
+def _safe_record(url: str, status: str, detail: str = "") -> None:
+    try:
+        record_post_verification(url, status, detail)
+    except Exception:
+        pass
 LOGS_DIR = ROOT_DIR / "logs"
 ERROR_LOG = LOGS_DIR / "error.log"
 
@@ -428,6 +442,7 @@ class FacebookGroupPoster:
                             self._remove_group(url)
                             self._clear_fail(url)
                             self._inc_posted_today()
+                            _safe_record(url, "pending" if status == "CHO_DUYET" else "success", status)
                             if status == "CHO_DUYET":
                                 self._log("Da gui bai (nhom cho kiem duyet) va luu xong.")
                             else:
@@ -448,6 +463,7 @@ class FacebookGroupPoster:
                             time.sleep(5)
                         except Exception as e:
                             write_error_log(f"{self.name} - {url}", e)
+                            _safe_record(url, "failed", repr(e))
                             fails = self._bump_fail(url)
                             if fails >= MAX_FAILS_BEFORE_REMOVE:
                                 self._log(f"Loi lan {fails}/{MAX_FAILS_BEFORE_REMOVE}, xoa nhom khoi danh sach: {repr(e)}")
@@ -536,6 +552,17 @@ def build_poster(
     raise ValueError(f"Trình duyệt không hợp lệ: {target}")
 
 
+def has_shared_source(root: Path) -> bool:
+    """True nếu có merged_groups.txt không rỗng (nguồn nhóm dùng chung cho cả hai trình duyệt)."""
+    merged = Path(root) / "merged_groups.txt"
+    try:
+        return merged.exists() and any(
+            ln.strip() for ln in merged.read_text(encoding="utf-8-sig").splitlines()
+        )
+    except OSError:
+        return False
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Chạy tool đăng bài nhóm Facebook")
     parser.add_argument(
@@ -574,8 +601,9 @@ def main() -> None:
     shared_lock = threading.Lock()
 
     targets = ["chrome", "coccoc"] if args.browser == "both" else [args.browser]
-    # Chạy cả hai trình duyệt trên CÙNG một nguồn nhóm thì chia đôi (chẵn/lẻ) để không đăng trùng.
-    split = len(targets) > 1 and not args.groups_file
+    # Chỉ chia chẵn/lẻ khi hai trình duyệt dùng CHUNG một nguồn (merged_groups.txt).
+    # Nếu mỗi trình duyệt có danh sách tay riêng (data/<tên>/groups.txt) thì giữ nguyên, không chia.
+    split = len(targets) > 1 and not args.groups_file and has_shared_source(ROOT_DIR)
     posters = [
         build_poster(
             t,

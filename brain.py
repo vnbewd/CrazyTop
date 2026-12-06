@@ -6,17 +6,72 @@ import subprocess
 import traceback
 from datetime import datetime
 import requests
-import config  # noqa: F401  (nạp .env trước khi đọc biến môi trường bên dưới)
+import config  # noqa: F401 (nạp .env trước khi đọc biến môi trường bên dưới)
 from knowledge_loader import load_tools_index, load_text_knowledge
 
 try:
-    from tools import TOOLS, format_memory_context
+    from tools import TOOLS, TOOL_SCHEMAS, format_memory_context
 except ImportError:
     TOOLS = {}
+    TOOL_SCHEMAS = []
 
     def format_memory_context(limit: int = 10) -> str:
         return "Chưa nạp được module tools.py."
 
+try:
+    from modules.task_manager import (
+        init_db as init_task_db,
+        record_task as record_sqlite_task,
+        update_task_status as update_sqlite_task_status,
+        format_recent_tasks,
+    )
+except ImportError:
+    def init_task_db():
+        return None
+
+    def record_sqlite_task(title: str, intent: str = "RUN", status: str = "queued", detail: str = "", job_key: str = "") -> int:
+        return -1
+
+    def update_sqlite_task_status(run_id: int | None, status: str, detail: str = "") -> None:
+        return None
+
+    def format_recent_tasks(limit: int = 8) -> str:
+        return ""
+
+try:
+    from modules.long_term_memory import (
+        init_fts_db,
+        sync_knowledge_index,
+        format_long_term_memory,
+    )
+except ImportError:
+    def init_fts_db() -> bool:
+        return False
+
+    def sync_knowledge_index(force: bool = False) -> dict:
+        return {"ok": False}
+
+    def format_long_term_memory(query: str, limit: int = 4, max_total_chars: int = 2400) -> str:
+        return ""
+
+try:
+    from modules.semantic_memory import (
+        get_semantic_index,
+        format_semantic_context,
+    )
+except ImportError:
+    def get_semantic_index():
+        return None
+
+    def format_semantic_context(query: str, top_k: int = 4, max_chars: int = 2000) -> str:
+        return ""
+
+try:
+    from modules.planner import build_execution_plan
+except ImportError:
+    def build_execution_plan(user_input, tools_map, detect_intent_fn, plan_intent_fn, extract_browser_fn, extract_keyword_fn):
+        intent = detect_intent_fn(user_input)
+        return plan_intent_fn(intent, user_input, tools_map) if intent != "CHAT" else []
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 LOGS_DIR = os.path.join(BASE_DIR, "logs")
@@ -27,6 +82,9 @@ OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434/api/chat")
 OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen2.5:3b")  # 3b: phản hồi nhanh (xem HANDOFF)
 MAX_AGENT_STEPS = 5
 
+init_task_db()
+init_fts_db()
+
 
 def log_error(message: str):
     os.makedirs(LOGS_DIR, exist_ok=True)
@@ -35,18 +93,29 @@ def log_error(message: str):
         f.write(f"[{timestamp}] {message}\n")
 
 
-def extract_video_url(text: str):
+def extract_video_urls(text: str) -> list[str]:
     if not text:
-        return None
+        return []
     video_pattern = r"(https?://(?:www\.|m\.|web\.|vt\.|vm\.)?(?:facebook\.com|fb\.watch|tiktok\.com|youtube\.com|youtu\.be)/\S+)"
-    match = re.search(video_pattern, text)
-    return match.group(1) if match else None
+    matches = re.findall(video_pattern, text)
+    seen = set()
+    urls = []
+    for u in matches:
+        clean_u = u.rstrip(".,;!?\"')")
+        if clean_u not in seen:
+            seen.add(clean_u)
+            urls.append(clean_u)
+    return urls
+
+
+def extract_video_url(text: str):
+    urls = extract_video_urls(text)
+    return urls[0] if urls else None
 
 
 def wants_audio_only(text: str) -> bool:
     t = (text or "").lower()
-    # Hỗ trợ cả từ khóa ngắn gọn "nhạc" (dùng regex r"\bnhạc\b" để không dính nhầm chữ khác)
-    keywords = ["tách nhạc", "tải nhạc", "mp3", "âm thanh", "audio", "lấy nhạc"]
+    keywords = ["tách nhạc", "tải nhạc", "mp3", "âm thanh", "audio", "lấy nhạc", "tách mp3"]
     if any(k in t for k in keywords):
         return True
     if re.search(r"\bnhạc\b", t):
@@ -62,14 +131,35 @@ def handle_video_download(url: str, audio_only: bool = False):
         return {
             "ok": False,
             "file_path": None,
-            "message": "Chưa tìm thấy module tải video. Hãy lưu file vào D:\\JARVIS_AI\\modules\\video_downloader.py"
+            "message": "Chưa tìm thấy module tải video. Hãy lưu file vào D:\\JARVIS_AI\\modules\\video_downloader.py",
         }
     except Exception as exc:
         log_error(f"Video download error: {exc}\n{traceback.format_exc()}")
         return {
             "ok": False,
             "file_path": None,
-            "message": f"Lỗi khi tải: {exc}. Chi tiết đã ghi vào logs/error.log."
+            "message": f"Lỗi khi tải: {exc}. Chi tiết đã ghi vào logs/error.log.",
+        }
+
+
+def handle_video_batch(source: str | list[str], audio_only: bool = True, folder_name: str | None = None) -> dict:
+    try:
+        from modules.video_batch_agent import run_video_batch
+        return run_video_batch(
+            source=source,
+            folder_name=folder_name,
+            extract_mp3=audio_only,
+        )
+    except ImportError:
+        return {
+            "ok": False,
+            "report": "Chưa tìm thấy module xử lý hàng loạt. Hãy lưu file vào D:\\JARVIS_AI\\modules\\video_batch_agent.py",
+        }
+    except Exception as exc:
+        log_error(f"Video batch error: {exc}\n{traceback.format_exc()}")
+        return {
+            "ok": False,
+            "report": f"Lỗi khi tải danh sách video: {exc}. Chi tiết đã ghi vào logs/error.log.",
         }
 
 
@@ -169,7 +259,7 @@ def extract_keyword(text: str):
             return cleaned
 
     m_explicit = re.search(
-        r"(?:từ khóa|keyword|chủ đề|lọc)\s+(.+?)(?:\s+(?:giới hạn|limit|số lượng|tối đa|đã tham gia|chưa tham gia|tự tham gia|tham gia|trình duyệt|chrome|cốc cốc|coccoc)\b.*|$)",
+        r"(?:từ khóa|keyword|chủ đề|lọc)\s+(.+?)(?:\s+(?:giới hạn|limit|số lượng|tối đa|đã tham gia|chưa tham gia|tự tham gia|tham gia|trình duyệt|chrome|cốc cốc|coccoc)\b.*$)",
         text,
         flags=re.IGNORECASE,
     )
@@ -179,7 +269,7 @@ def extract_keyword(text: str):
             return cleaned
 
     m_group_topic = re.search(
-        r"(?:nhóm|groups?)\s+(?:về\s+|chủ đề\s+|từ khóa\s+)?(.+?)(?:\s+(?:đã tham gia|chưa tham gia|đã vào|tự tham gia|tham gia|giới hạn|limit|số lượng|tối đa|trên chrome|trên cốc cốc|trên coccoc|chrome|cốc cốc|coccoc)\b.*|$)",
+        r"(?:nhóm|groups?)\s+(?:về\s+|chủ đề\s+|từ khóa\s+)?(.+?)(?:\s+(?:đã tham gia|chưa tham gia|đã vào|tự tham gia|tham gia|giới hạn|limit|số lượng|tối đa|trên chrome|trên cốc cốc|trên coccoc|chrome|cốc cốc|coccoc)\b.*$)",
         text,
         flags=re.IGNORECASE,
     )
@@ -202,7 +292,10 @@ def extract_keyword(text: str):
 
 
 def detect_intent(user_input: str) -> str:
-    if extract_video_url(user_input):
+    urls = extract_video_urls(user_input)
+    if len(urls) > 1:
+        return "DOWNLOAD_VIDEO_BATCH"
+    if len(urls) == 1:
         return "DOWNLOAD_VIDEO"
     text = user_input.lower().strip()
     if any(k in text for k in ["đăng bài", "post fb", "post facebook", "đăng nhóm"]):
@@ -211,8 +304,6 @@ def detect_intent(user_input: str) -> str:
         return "SYNC_SPLIT_50_50"
     if any(k in text for k in ["tự tham gia", "tham gia luôn", "tham gia nhóm", "vào nhóm", "join nhóm", "auto join", "auto-join", "bỏ qua nhóm đã tham gia", "bỏ qua đã tham gia"]):
         return "FIND_UNJOINED"
-    # "tìm nhóm X đã tham gia" là LIỆT KÊ nhóm đã vào, không phải xin tham gia nhóm mới.
-    # (Trước đây rơi vào nhánh "tham gia" bên dưới và bị hiểu thành FIND_UNJOINED + auto-join.)
     mentions_joined = any(k in text for k in ["đã tham gia", "joined", "nhóm đã vào"])
     mentions_skip = any(k in text for k in ["bỏ qua", "chưa tham gia", "unjoined", "tránh trùng"])
     if mentions_joined and not mentions_skip:
@@ -277,6 +368,26 @@ def build_module_args(intent: str, user_input: str) -> list:
     return args
 
 
+def _format_tools_guide() -> str:
+    if not TOOLS:
+        return ""
+    lines = ["Bạn có các công cụ sau:"]
+    for idx, name in enumerate(TOOLS.keys(), start=1):
+        desc = ""
+        for schema in TOOL_SCHEMAS:
+            if schema.get("name") == name:
+                desc = f": {schema.get('description', '')}"
+                break
+        lines.append(f"{idx}. {name}{desc}")
+    lines.append(
+        "\nMỗi lượt phản hồi, BẮT BUỘC trả về đúng 1 đối tượng JSON:\n"
+        '- Gọi công cụ: {"action": "tool", "tool": "tên_tool", "args": {...}}\n'
+        '- Trả lời cuối: {"action": "final", "answer": "câu trả lời tiếng Việt"}\n'
+        "Quy tắc: Không bịa nội dung tệp khi chưa đọc. Chỉ gọi 1 công cụ mỗi bước."
+    )
+    return "\n".join(lines)
+
+
 def build_system_prompt(user_input: str) -> str:
     text = user_input.lower()
     parts = [
@@ -292,23 +403,21 @@ def build_system_prompt(user_input: str) -> str:
         if coding_ctx:
             parts.append("Ghi chú kỹ thuật:\n" + coding_ctx)
 
+    sem_ctx = format_semantic_context(user_input, top_k=4, max_chars=2000)
+    if sem_ctx:
+        parts.append(sem_ctx)
+
+    fts_ctx = format_long_term_memory(user_input, limit=4, max_total_chars=2400)
+    if fts_ctx:
+        parts.append("[Tri thức dài hạn liên quan - SQLite FTS5]\n" + fts_ctx)
+
     notes_ctx = format_memory_context(limit=10)
     if notes_ctx:
         parts.append("[Ghi chú dài hạn đã lưu]\n" + notes_ctx)
 
-    if TOOLS:
-        parts.append(
-            "Bạn có 5 công cụ cục bộ:\n"
-            "1. list_dir(path): liệt kê tệp/thư mục trong dự án.\n"
-            "2. read_file(path, max_lines): đọc tệp văn bản.\n"
-            "3. write_file(path, content, mode): ghi hoặc nối ('overwrite' | 'append') vào tệp (có hỏi xác nhận).\n"
-            "4. save_note(note, tag): lưu ghi chú dài hạn.\n"
-            "5. read_notes(limit, tag): đọc lại ghi chú đã lưu.\n\n"
-            "Mỗi lượt phản hồi, BẮT BUỘC trả về đúng 1 đối tượng JSON:\n"
-            '- Gọi công cụ: {"action": "tool", "tool": "tên_tool", "args": {...}}\n'
-            '- Trả lời cuối: {"action": "final", "answer": "câu trả lời tiếng Việt"}\n'
-            "Quy tắc: Không bịa nội dung tệp khi chưa đọc. Chỉ gọi 1 công cụ mỗi bước."
-        )
+    tools_guide = _format_tools_guide()
+    if tools_guide:
+        parts.append(tools_guide)
     return "\n\n".join(parts)
 
 
@@ -337,9 +446,12 @@ def _parse_model_json(raw: str) -> dict:
 
 
 def chat_with_ollama(user_input: str, history: list, confirm_callback=None) -> str:
-    video_url = extract_video_url(user_input)
-    if video_url:
-        res = handle_video_download(video_url, audio_only=wants_audio_only(user_input))
+    urls = extract_video_urls(user_input)
+    if len(urls) > 1:
+        res = handle_video_batch(urls, audio_only=wants_audio_only(user_input))
+        return res["report"]
+    if len(urls) == 1:
+        res = handle_video_download(urls[0], audio_only=wants_audio_only(user_input))
         return res["message"]
 
     system_prompt = build_system_prompt(user_input)
@@ -352,6 +464,7 @@ def chat_with_ollama(user_input: str, history: list, confirm_callback=None) -> s
         if not use_agent:
             return _call_ollama(messages, json_mode=False) or "(Không có phản hồi từ Ollama)"
 
+        allowed_names = ", ".join(TOOLS.keys())
         for step in range(1, MAX_AGENT_STEPS + 1):
             raw_reply = _call_ollama(messages, json_mode=True)
             decision = _parse_model_json(raw_reply)
@@ -372,11 +485,11 @@ def chat_with_ollama(user_input: str, history: list, confirm_callback=None) -> s
                         "ok": False,
                         "data": None,
                         "error": f"Tool không tồn tại: {tool_name}",
-                        "hint": "Chỉ dùng list_dir, read_file, write_file, save_note, read_notes.",
+                        "hint": f"Chỉ dùng các tool hợp lệ: {allowed_names}.",
                     }, ensure_ascii=False)
                 else:
                     try:
-                        if tool_name == "write_file" and confirm_callback is not None:
+                        if tool_name in {"write_file", "drive_trash"} and confirm_callback is not None:
                             args["confirm_callback"] = confirm_callback
                         tool_output = func(**args)
                     except TypeError as exc:
@@ -411,13 +524,20 @@ def chat_with_ollama(user_input: str, history: list, confirm_callback=None) -> s
 
 def run_module(script_rel_path: str, extra_args=None):
     script_path = os.path.join(BASE_DIR, script_rel_path)
+    cmd_str = f"{script_rel_path} {' '.join(extra_args or [])}".strip()
+    run_id = record_sqlite_task(title=cmd_str, intent="CLI_RUN", status="running", detail=cmd_str)
     if not os.path.exists(script_path):
         print(f"[CrazyTop] Không tìm thấy file: {script_path}")
+        update_sqlite_task_status(run_id, "failed", f"Không tìm thấy file: {script_path}")
         return
     py_cmd = PYTHON_EXE if os.path.exists(PYTHON_EXE) else sys.executable
     cmd = [py_cmd, script_path] + (extra_args or [])
     print(f"[CrazyTop] Đang chạy: {' '.join(cmd)}")
-    subprocess.run(cmd, cwd=BASE_DIR)
+    proc = subprocess.run(cmd, cwd=BASE_DIR)
+    if proc.returncode == 0:
+        update_sqlite_task_status(run_id, "done", "Hoàn tất (rc=0)")
+    else:
+        update_sqlite_task_status(run_id, "failed", f"Thoát với mã lỗi {proc.returncode}")
 
 
 DEFAULT_SCRIPTS = {
@@ -429,7 +549,6 @@ DEFAULT_SCRIPTS = {
 
 
 def resolve_script(intent: str, tools_map: dict) -> str:
-    """Tìm script cho một intent: tools_index.json > mặc định (POST_FB: main.py nếu có, không thì fb_poster)."""
     declared = (tools_map.get(intent) or {}).get("script")
     if declared:
         return declared
@@ -439,7 +558,6 @@ def resolve_script(intent: str, tools_map: dict) -> str:
 
 
 def plan_auto_clean(intent: str, user_input: str, tools_map: dict) -> list[dict]:
-    """Các bước lọc file sạch chạy SAU khi tìm nhóm. Mỗi bước: {title, script, args, requires}."""
     if intent not in {"FIND_JOINED", "FIND_UNJOINED"}:
         return []
     if intent == "FIND_UNJOINED" and wants_from_file(user_input):
@@ -464,13 +582,12 @@ def plan_auto_clean(intent: str, user_input: str, tools_map: dict) -> list[dict]
             "title": f"Lọc file sạch {br} -> {out_rel}",
             "script": merge_script,
             "args": merge_args,
-            "requires": [inp_rel],  # chỉ chạy nếu bước tìm nhóm đã tạo ra file này
+            "requires": [inp_rel],
         })
     return steps
 
 
 def plan_post_fb(user_input: str, tools_map: dict) -> list[dict]:
-    """Kế hoạch đăng bài: nếu có groups_chrome.txt và groups_coccoc.txt thì chia tải 50/50."""
     poster_script = resolve_script("POST_FB", tools_map)
     chrome_list_file = os.path.join(BASE_DIR, "groups_chrome.txt")
     coccoc_list_file = os.path.join(BASE_DIR, "groups_coccoc.txt")
@@ -499,7 +616,6 @@ def plan_post_fb(user_input: str, tools_map: dict) -> list[dict]:
 
 
 def plan_intent(intent: str, user_input: str, tools_map: dict) -> list[dict]:
-    """Biến một intent tự động hóa thành danh sách bước chạy tuần tự. Rỗng nếu không phải intent tự động hóa."""
     if intent == "POST_FB":
         return plan_post_fb(user_input, tools_map)
     if intent in {"SYNC_SPLIT_50_50", "FIND_JOINED", "FIND_UNJOINED", "MERGE_GROUPS"}:
@@ -526,13 +642,45 @@ def run_post_fb_50_50(user_input: str, tools_map: dict):
     steps = plan_post_fb(user_input, tools_map)
     if len(steps) > 1:
         print("[CrazyTop] Chế độ chia tải 50/50: Chrome đăng nửa đầu, Cốc Cốc đăng nửa sau.")
-    for step in steps:
+        for step in steps:
+            run_module(step["script"], step["args"])
+
+
+def run_plan(user_input: str, tools_map: dict) -> bool:
+    plan = build_execution_plan(
+        user_input=user_input,
+        tools_map=tools_map,
+        detect_intent_fn=detect_intent,
+        plan_intent_fn=plan_intent,
+        extract_browser_fn=extract_browser,
+        extract_keyword_fn=extract_keyword,
+    )
+    if not plan:
+        return False
+
+    print(f"[Planner] Lập kế hoạch {len(plan)} bước:")
+    for step in plan:
+        print(f" {step.get('step_index')}. {step.get('title')} -> {step.get('script')} {' '.join(step.get('args', []))}")
+
+    for step in plan:
+        reqs = step.get("requires") or []
+        if any(not os.path.exists(os.path.join(BASE_DIR, r)) for r in reqs):
+            print(f"[Planner] Bỏ qua bước '{step.get('title')}' vì thiếu file đầu vào: {reqs}")
+            continue
         run_module(step["script"], step["args"])
+    return True
 
 
 def main():
     print(f"=== CRAZYTOP AI (D:\\JARVIS_AI) | Model: {OLLAMA_MODEL} ===")
-    print("Gõ lệnh tự nhiên hoặc 'exit' để thoát.\n")
+    sync_res = sync_knowledge_index(force=False)
+    if sync_res.get("ok"):
+        print(f"[LTM-FTS5] Đã cập nhật {sync_res.get('indexed_files', 0)} file tri thức.")
+    sem_idx = get_semantic_index()
+    if sem_idx is not None:
+        sem_res = sem_idx.sync(force=False)
+        print(f"[SemanticIndex] Tổng {sem_res.get('total_chunks', 0)} đoạn tri thức sẵn sàng.")
+    print("Gõ lệnh tự nhiên, 'tasks' để xem lịch sử SQLite, hoặc 'exit' để thoát.\n")
     tools_data = load_tools_index()
     tools_map = {t["intent"]: t for t in tools_data.get("tools", [])}
     chat_history = []
@@ -545,26 +693,25 @@ def main():
             if user_input.lower() in ["exit", "quit", "thoát"]:
                 print("CrazyTop: Tạm biệt!")
                 break
+            if user_input.lower() in ["tasks", "lich su", "lịch sử"]:
+                print(format_recent_tasks(8) + "\n")
+                continue
 
             intent = detect_intent(user_input)
-            if intent == "DOWNLOAD_VIDEO":
+            if intent == "DOWNLOAD_VIDEO_BATCH":
+                urls = extract_video_urls(user_input)
+                audio_only = wants_audio_only(user_input)
+                print(f"CrazyTop: Đã nhận diện {len(urls)} link. Đang chạy CrazyTop V2 xử lý hàng loạt...")
+                res = handle_video_batch(urls, audio_only=audio_only)
+                print(f"CrazyTop:\n{res['report']}\n")
+            elif intent == "DOWNLOAD_VIDEO":
                 video_url = extract_video_url(user_input)
                 audio_only = wants_audio_only(user_input)
                 print("CrazyTop: Đã nhận diện link. Đang kéo về cho bạn...")
                 res = handle_video_download(video_url, audio_only=audio_only)
                 print(f"CrazyTop: {res['message']}\n")
-            elif intent == "SYNC_SPLIT_50_50":
-                mod_args = build_module_args(intent, user_input)
-                print(f"CrazyTop: Nhận diện lệnh [SYNC_SPLIT_50_50] -> modules/sync_and_split_groups.py {' '.join(mod_args)}")
-                run_module("modules/sync_and_split_groups.py", mod_args)
-            elif intent == "POST_FB":
-                run_post_fb_50_50(user_input, tools_map)
-            elif intent in tools_map:
-                tool_info = tools_map[intent]
-                mod_args = build_module_args(intent, user_input)
-                print(f"CrazyTop: Nhận diện lệnh [{intent}] -> {tool_info['script']} {' '.join(mod_args)}")
-                run_module(tool_info["script"], mod_args)
-                auto_clean_browser_groups(intent, user_input, tools_map)
+            elif run_plan(user_input, tools_map):
+                print()
             else:
                 reply = chat_with_ollama(user_input, chat_history)
                 print(f"CrazyTop: {reply}\n")
@@ -584,6 +731,10 @@ def sync_knowledge_safe(timeout_sec: int = 30) -> bool:
     script_path = os.path.join(BASE_DIR, "modules", "sync_drive.py")
     if not os.path.exists(script_path):
         print(f"[brain] Bỏ qua đồng bộ Drive: không tìm thấy {script_path}")
+        sync_knowledge_index(force=False)
+        sem_idx = get_semantic_index()
+        if sem_idx is not None:
+            sem_idx.sync(force=False)
         return False
 
     py_cmd = PYTHON_EXE if os.path.exists(PYTHON_EXE) else sys.executable
@@ -598,16 +749,32 @@ def sync_knowledge_safe(timeout_sec: int = 30) -> bool:
         )
         if result.returncode == 0:
             print("[brain] Đồng bộ tri thức từ Drive thành công.")
+            sync_knowledge_index(force=False)
+            sem_idx = get_semantic_index()
+            if sem_idx is not None:
+                sem_idx.sync(force=False)
             return True
 
         err_msg = (result.stderr or result.stdout or "").strip()
         print(f"[brain] Đồng bộ Drive không hoàn tất (bỏ qua để chạy tiếp): {err_msg}")
+        sync_knowledge_index(force=False)
+        sem_idx = get_semantic_index()
+        if sem_idx is not None:
+            sem_idx.sync(force=False)
         return False
     except subprocess.TimeoutExpired:
         print(f"[brain] Đồng bộ Drive quá {timeout_sec}s (bỏ qua để chạy tiếp).")
+        sync_knowledge_index(force=False)
+        sem_idx = get_semantic_index()
+        if sem_idx is not None:
+            sem_idx.sync(force=False)
         return False
     except Exception as exc:
         print(f"[brain] Lỗi bất ngờ khi đồng bộ Drive (bỏ qua): {exc}")
+        sync_knowledge_index(force=False)
+        sem_idx = get_semantic_index()
+        if sem_idx is not None:
+            sem_idx.sync(force=False)
         return False
 
 

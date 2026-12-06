@@ -142,7 +142,7 @@ def test_nd_writes_files_with_backup(env):
 
 def test_txt_requires_alias_and_is_sanitized(env):
     bot, tg, *_ = env
-    tg.files["f1"] = "https://www.facebook.com/groups/a/\nhttps://www.facebook.com/groups/b/\n".encode()
+    tg.files["f1"] = "danh sach nhom A\ndanh sach nhom B\n".encode()
     doc = {"file_id": "f1", "file_name": "../../groups.txt"}
     bot.dispatch(msg(document=doc))
     assert "caption" in tg.last() and not (config.DATA_DIR / "chrome").exists()

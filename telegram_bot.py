@@ -3,16 +3,18 @@
 
 - Chỉ nhận lệnh từ ALLOWED_USER_ID trong chat riêng (thiếu cấu hình thì không chạy).
 - Mọi tác vụ tự động hóa đi qua hàng đợi (job_queue.py): mỗi lúc chỉ một việc, dừng khẩn cấp được.
-- Việc có thể gây hậu quả (đăng bài, xin tham gia nhóm...) luôn hỏi lại bằng nút trước khi chạy.
+- Việc có thể gây hậu quả (đăng bài, xin tham gia nhóm, xóa file Drive...) luôn hỏi lại bằng nút trước khi chạy.
 - Token và user id nằm trong file .env, không nằm trong mã nguồn.
 """
 from __future__ import annotations
 
+import json
 import logging
 import logging.handlers
 import re
 import secrets
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -25,6 +27,29 @@ import config
 import reports
 from job_queue import Job, JobManager, Step, close_all_browsers
 from knowledge_loader import load_tools_index
+
+try:
+    from modules.long_term_memory import (
+        init_fts_db,
+        sync_knowledge_index,
+        search_knowledge_fts,
+    )
+except ImportError:
+    def init_fts_db() -> bool:
+        return False
+
+    def sync_knowledge_index(force: bool = False) -> dict:
+        return {"ok": False}
+
+    def search_knowledge_fts(query: str, limit: int = 4, category: str | None = None) -> list[dict]:
+        return []
+
+try:
+    from modules.gdrive_agent import drive_search, drive_read, drive_trash
+except ImportError:
+    drive_search = None
+    drive_read = None
+    drive_trash = None
 
 BASE_DIR = config.BASE_DIR
 log = logging.getLogger("crazytop.bot")
@@ -44,17 +69,22 @@ PENDING_TTL_SEC = 600
 
 HELP_TEXT = (
     "CrazyTop sẵn sàng.\n\n"
-    "Lệnh:\n"
+    "Lệnh điều khiển:\n"
     "/ca2 /chrome /coccoc : chạy file .bat tương ứng\n"
     "/trangthai : xem việc đang chạy và hàng chờ\n"
     "/dung : dừng khẩn cấp (bỏ hàng chờ, tắt việc đang chạy)\n"
     "/update : đẩy file .py và đồng bộ HANDOFF với Drive\n"
     "/reset : xóa lịch sử trò chuyện tạm\n\n"
+    "Lệnh Google Drive (tách riêng khỏi chat):\n"
+    "/drive_tim <từ khóa> : tìm file trên Drive và lấy ID\n"
+    "/drive_doc <file_id> : đọc nội dung file trên Drive\n"
+    "/drive_xoa <file_id> : chuyển file vào Thùng rác (có nút xác nhận)\n\n"
+    "Nhắn \"chốt phiên\" : cập nhật chỉ mục FTS5, đẩy tri thức lên Drive & đồng bộ HANDOFF.\n"
     "Nhắn tự nhiên (đăng bài, tìm nhóm...): bot tóm tắt và hỏi xác nhận bằng nút rồi mới chạy.\n"
-    "Dán link Facebook/TikTok/YouTube: tải video. Thêm chữ \"nhạc\" để tách MP3.\n"
+    "Dán 1 hoặc nhiều link Facebook/TikTok/YouTube (hoặc gửi file .txt chứa link): tải video. Thêm chữ \"nhạc\"/\"mp3\" để tách MP3.\n"
     "nd 1: ... | nd 2: ... | nd 12: ... : sửa nội dung bài đăng (1=Chrome, 2=Cốc Cốc, 12=cả hai).\n"
     "Gửi ảnh (caption 1/2/12, mặc định 12): lưu vào thư mục ảnh đăng bài.\n"
-    "Gửi file .txt (BẮT BUỘC có caption 1/2/12): lưu vào data của trình duyệt, bản cũ giữ thành .bak."
+    "Gửi file .txt (caption 1/2/12): lưu vào data của trình duyệt, bản cũ giữ thành .bak."
 )
 
 
@@ -104,6 +134,12 @@ def backup_then_write(path: Path, data: bytes) -> bool:
         shutil.copy2(path, path.with_name(path.name + ".bak"))
     path.write_bytes(data)
     return existed
+
+
+def is_chot_phien_command(text: str) -> bool:
+    """Kiểm tra lệnh 'chốt phiên' (khớp chính xác hoặc mở đầu câu)."""
+    cleaned = re.sub(r"[.!?,;:\s]+", " ", (text or "").strip().lower()).strip()
+    return cleaned == "chốt phiên" or cleaned.startswith("chốt phiên ")
 
 
 # --------------------------------------------------------------------------- Telegram API
@@ -210,7 +246,7 @@ class Telegram:
 MAIN_MENU = [
     [("Chạy Chrome", "m:chrome"), ("Chạy Cốc Cốc", "m:coccoc"), ("Chạy Ca 2", "m:ca2")],
     [("Trạng thái", "m:status"), ("DỪNG KHẨN CẤP", "m:stop")],
-    [("Cập nhật Drive", "m:update"), ("Hướng dẫn", "m:help")],
+    [("Cập nhật Drive", "m:update"), ("Chốt phiên", "m:chotphien"), ("Hướng dẫn", "m:help")],
 ]
 
 
@@ -226,6 +262,7 @@ class CrazyTopBot:
         self.pending_lock = threading.Lock()
         self.pending_confirms: dict[int, dict] = {}
         self.confirm_lock = threading.Lock()
+        self.pending_drive_trash: dict[str, dict] = {}
         self.llm_lock = threading.Lock()
         self.update_lock = threading.Lock()
         self.media_alias: dict[str, tuple[str, float]] = {}
@@ -233,7 +270,8 @@ class CrazyTopBot:
     # ----------------------------------------------------------- vòng lặp chính
     def run(self) -> None:
         self._flush_backlog()
-        threading.Thread(target=brain.sync_knowledge_safe, kwargs={"timeout_sec": 30}, daemon=True).start()
+        init_fts_db()
+        threading.Thread(target=self._startup_sync_and_index, daemon=True).start()
         try:
             self.tg.call(
                 "setMyCommands",
@@ -242,6 +280,9 @@ class CrazyTopBot:
                     {"command": "ca2", "description": "Chạy Chay_Ca_2.bat"},
                     {"command": "chrome", "description": "Chạy Chay_Chrome.bat"},
                     {"command": "coccoc", "description": "Chạy Chay_CocCoc.bat"},
+                    {"command": "drive_tim", "description": "Tìm file trên Google Drive"},
+                    {"command": "drive_doc", "description": "Đọc file Drive theo ID"},
+                    {"command": "drive_xoa", "description": "Xóa file Drive vào Thùng rác"},
                     {"command": "trangthai", "description": "Xem việc đang chạy"},
                     {"command": "dung", "description": "Dừng khẩn cấp"},
                     {"command": "update", "description": "Cập nhật Drive"},
@@ -278,6 +319,10 @@ class CrazyTopBot:
                 log.warning("Lỗi Telegram: %s", exc)
                 time.sleep(min(backoff, 60) if not exc.retry_after else exc.retry_after)
                 backoff = min(backoff * 2, 60)
+
+    def _startup_sync_and_index(self) -> None:
+        brain.sync_knowledge_safe(timeout_sec=30)
+        sync_knowledge_index(force=False)
 
     def _flush_backlog(self) -> None:
         """Bỏ qua mọi tin nhắn tồn đọng lúc bot tắt, để khởi động lại không vô tình chạy lại lệnh cũ."""
@@ -320,13 +365,18 @@ class CrazyTopBot:
         if text.startswith("/"):
             return self.handle_command(chat_id, text)
 
+        if is_chot_phien_command(text):
+            return self.start_chot_phien(chat_id)
+
         nd = parse_nd(text)
         if nd:
             return self.handle_nd(chat_id, *nd)
 
-        url = brain.extract_video_url(text)
-        if url:
-            return self.enqueue_video(chat_id, url, brain.wants_audio_only(text))
+        urls = brain.extract_video_urls(text)
+        if len(urls) > 1:
+            return self.enqueue_video_batch(chat_id, urls, audio_only=brain.wants_audio_only(text))
+        if len(urls) == 1:
+            return self.enqueue_video(chat_id, urls[0], brain.wants_audio_only(text))
 
         intent = brain.detect_intent(text)
         plan = brain.plan_intent(intent, text, self.tools_map)
@@ -336,7 +386,10 @@ class CrazyTopBot:
         threading.Thread(target=self._chat_worker, args=(chat_id, text), daemon=True).start()
 
     def handle_command(self, chat_id: int, text: str) -> None:
-        cmd = text.lower().split()[0].split("@")[0]
+        parts = text.split(maxsplit=1)
+        cmd = parts[0].lower().split("@")[0]
+        arg = parts[1].strip() if len(parts) > 1 else ""
+
         if cmd in {"/start", "/menu"}:
             self.tg.send(chat_id, "Bảng điều khiển CrazyTop:", MAIN_MENU)
         elif cmd == "/help":
@@ -358,8 +411,86 @@ class CrazyTopBot:
         elif cmd == "/huy":
             if not self.resolve_confirm(chat_id, False):
                 self.tg.send(chat_id, "Hiện không có yêu cầu ghi tệp nào đang chờ.")
+        elif cmd == "/drive_tim":
+            self.handle_drive_search(chat_id, arg)
+        elif cmd == "/drive_doc":
+            self.handle_drive_read(chat_id, arg)
+        elif cmd == "/drive_xoa":
+            self.handle_drive_trash_ask(chat_id, arg)
         else:
             self.tg.send(chat_id, "Lệnh không có trong danh sách. Gõ /help để xem.")
+
+    # ----------------------------------------------------------- lệnh Google Drive
+    def handle_drive_search(self, chat_id: int, query: str) -> None:
+        if not drive_search:
+            self.tg.send(chat_id, "Chưa có modules/gdrive_agent.py hoặc chưa cài thư viện Google Drive API.")
+            return
+        if not query:
+            self.tg.send(chat_id, "Cú pháp: /drive_tim <từ khóa>\nVí dụ: /drive_tim HANDOFF")
+            return
+
+        def _work() -> None:
+            try:
+                raw = drive_search(query, limit=10)
+                data = json.loads(raw)
+                if not data.get("ok"):
+                    self.tg.send(chat_id, f"Lỗi tìm Drive: {data.get('error')}")
+                    return
+                files = data.get("files") or []
+                if not files:
+                    self.tg.send(chat_id, f"Không tìm thấy file nào khớp '{query}' trên Google Drive.")
+                    return
+                lines = [f"Tìm thấy {len(files)} file cho '{query}':\n"]
+                for i, f in enumerate(files, 1):
+                    lines.append(f"{i}. {f.get('name')}\n   ID: {f.get('id')}")
+                lines.append("\nDùng /drive_doc <ID> để đọc hoặc /drive_xoa <ID> để xóa vào Thùng rác.")
+                self.tg.send(chat_id, "\n".join(lines))
+            except Exception as exc:
+                self.tg.send(chat_id, f"Lỗi /drive_tim: {config.redact(str(exc))}")
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def handle_drive_read(self, chat_id: int, file_id: str) -> None:
+        if not drive_read:
+            self.tg.send(chat_id, "Chưa có modules/gdrive_agent.py hoặc chưa cài thư viện Google Drive API.")
+            return
+        if not file_id:
+            self.tg.send(chat_id, "Cú pháp: /drive_doc <file_id>\n(Dùng /drive_tim <từ khóa> để lấy file_id)")
+            return
+
+        def _work() -> None:
+            try:
+                raw = drive_read(file_id, max_chars=7000)
+                data = json.loads(raw)
+                if not data.get("ok"):
+                    self.tg.send(chat_id, f"Không đọc được file: {data.get('error')}")
+                    return
+                name = data.get("name", file_id)
+                content = data.get("content", "")
+                note = "\n\n(Nội dung đã cắt bớt do quá dài)" if data.get("truncated") else ""
+                self.tg.send(chat_id, f"📄 {name}\n\n{content}{note}")
+            except Exception as exc:
+                self.tg.send(chat_id, f"Lỗi /drive_doc: {config.redact(str(exc))}")
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def handle_drive_trash_ask(self, chat_id: int, file_id: str) -> None:
+        if not drive_trash:
+            self.tg.send(chat_id, "Chưa có modules/gdrive_agent.py hoặc chưa cài thư viện Google Drive API.")
+            return
+        if not file_id:
+            self.tg.send(chat_id, "Cú pháp: /drive_xoa <file_id>\n(Dùng /drive_tim <từ khóa> để lấy file_id)")
+            return
+
+        token = secrets.token_hex(6)
+        with self.pending_lock:
+            self._purge_pending()
+            self.pending_drive_trash[token] = {"file_id": file_id, "expires": time.time() + PENDING_TTL_SEC}
+        self.tg.send(
+            chat_id,
+            f"⚠️ Xác nhận chuyển file Drive có ID:\n{file_id}\nvào Thùng rác?",
+            [[("Chuyển vào Thùng rác", f"dt_y:{token}"), ("Hủy", f"dt_n:{token}")]],
+        )
 
     # ----------------------------------------------------------- nút bấm
     def handle_callback(self, cb: dict) -> None:
@@ -384,6 +515,31 @@ class CrazyTopBot:
                 self.tg.send(chat_id, "Đã hủy, không chạy gì cả.")
             else:
                 self.enqueue(chat_id, item["title"], item["steps"])
+        elif data.startswith(("dt_y:", "dt_n:")):
+            action, _, token = data.partition(":")
+            with self.pending_lock:
+                self._purge_pending()
+                item = self.pending_drive_trash.pop(token, None)
+            if message_id:
+                self.tg.clear_keyboard(chat_id, message_id)
+            if not item:
+                self.tg.send(chat_id, "Yêu cầu xóa file Drive đã hết hạn hoặc đã xử lý.")
+            elif action == "dt_n":
+                self.tg.send(chat_id, "Đã hủy xóa file Drive.")
+            else:
+                file_id = item["file_id"]
+
+                def _trash_work() -> None:
+                    try:
+                        res = json.loads(drive_trash(file_id))
+                        if res.get("ok"):
+                            self.tg.send(chat_id, res.get("message", "Đã chuyển file vào Thùng rác."))
+                        else:
+                            self.tg.send(chat_id, f"Lỗi xóa file: {res.get('error')}")
+                    except Exception as exc:
+                        self.tg.send(chat_id, f"Lỗi xóa file Drive: {config.redact(str(exc))}")
+
+                threading.Thread(target=_trash_work, daemon=True).start()
         elif data.startswith("m:"):
             key = data[2:]
             if key in BAT_JOBS:
@@ -394,6 +550,8 @@ class CrazyTopBot:
                 self.emergency_stop(chat_id)
             elif key == "update":
                 self.start_update(chat_id)
+            elif key == "chotphien":
+                self.start_chot_phien(chat_id)
             elif key == "help":
                 self.tg.send(chat_id, HELP_TEXT, MAIN_MENU)
         elif data == "cb:ask":
@@ -420,6 +578,8 @@ class CrazyTopBot:
         now = time.time()
         for token in [t for t, it in self.pending.items() if it["expires"] < now]:
             self.pending.pop(token, None)
+        for token in [t for t, it in self.pending_drive_trash.items() if it["expires"] < now]:
+            self.pending_drive_trash.pop(token, None)
 
     # ----------------------------------------------------------- tác vụ
     def _python(self) -> str:
@@ -454,6 +614,32 @@ class CrazyTopBot:
         label = "Tách nhạc MP3" if audio_only else "Tải video MP4"
         self.enqueue(chat_id, label, [Step(label, cmd, cwd=BASE_DIR)], snapshot=False)
 
+    def enqueue_video_batch(self, chat_id: int, source: str | list[str], audio_only: bool = True) -> None:
+        agent_script = BASE_DIR / "modules" / "video_batch_agent.py"
+        if not agent_script.is_file():
+            self.tg.send(chat_id, "Chưa có modules/video_batch_agent.py.")
+            return
+
+        if isinstance(source, list):
+            batch_dir = config.DOWNLOADS_DIR / "batch_inputs"
+            batch_dir.mkdir(parents=True, exist_ok=True)
+            input_file = batch_dir / f"urls_{time.strftime('%Y%m%d_%H%M%S')}.txt"
+            input_file.write_text("\n".join(source), encoding="utf-8")
+            src_arg = str(input_file)
+            count_label = f"{len(source)} link"
+        else:
+            src_arg = str(source)
+            count_label = Path(src_arg).name
+
+        py_code = (
+            "from modules.video_batch_agent import run_video_batch; "
+            f"res = run_video_batch({src_arg!r}, extract_mp3={bool(audio_only)}); "
+            "print(res.get('report', ''))"
+        )
+        cmd = [self._python(), "-c", py_code]
+        label = f"Tải video hàng loạt ({count_label})"
+        self.enqueue(chat_id, label, [Step(label, cmd, cwd=BASE_DIR)], snapshot=False)
+
     def propose_plan(self, chat_id: int, intent: str, plan: list[dict]) -> None:
         steps, problems = [], []
         for p in plan:
@@ -476,7 +662,7 @@ class CrazyTopBot:
         lines = [f"Mình hiểu là: {intent}. Sẽ chạy tuần tự:"]
         for i, p in enumerate(plan, 1):
             args = " ".join(map(str, p["args"]))
-            lines.append(f"{i}. {p['title']}\n   {p['script']} {args}"[:500])
+            lines.append(f"{i}. {p['title']}\n {p['script']} {args}"[:500])
         all_args = " ".join(" ".join(map(str, p["args"])) for p in plan)
         if intent == "POST_FB":
             lines.append("\nCẢNH BÁO: sẽ ĐĂNG BÀI THẬT vào các nhóm Facebook (có trần số bài mỗi ngày trong .env).")
@@ -537,6 +723,7 @@ class CrazyTopBot:
         res = self.jobs.stop()
         with self.pending_lock:
             self.pending.clear()
+            self.pending_drive_trash.clear()
         if not res["running"] and not res["dropped"]:
             self.tg.send(chat_id, "Không có tác vụ nào để dừng.")
             return
@@ -551,7 +738,7 @@ class CrazyTopBot:
     def start_update(self, chat_id: int) -> None:
         def _work() -> None:
             if not self.update_lock.acquire(blocking=False):
-                self.tg.send(chat_id, "Đang có một lệnh /update khác chạy, đợi nó xong nhé.")
+                self.tg.send(chat_id, "Đang có một lệnh đồng bộ/cập nhật Drive khác chạy, đợi nó xong nhé.")
                 return
             try:
                 from modules.update_drive import run_full_update
@@ -562,6 +749,59 @@ class CrazyTopBot:
             except Exception as exc:
                 log.exception("Lỗi /update")
                 self.tg.send(chat_id, f"/update lỗi: {config.redact(str(exc))}")
+            finally:
+                self.update_lock.release()
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def start_chot_phien(self, chat_id: int) -> None:
+        """Lệnh 'chốt phiên': cập nhật FTS5 knowledge, đẩy knowledge lên Drive & đồng bộ HANDOFF."""
+        def _work() -> None:
+            if not self.update_lock.acquire(blocking=False):
+                self.tg.send(chat_id, "Đang có một tác vụ đồng bộ Drive chạy, đợi nó xong nhé.")
+                return
+            try:
+                self.tg.send(chat_id, "Đang chốt phiên: cập nhật chỉ mục FTS5 và đồng bộ tri thức + HANDOFF lên Drive...")
+                summary: list[str] = []
+
+                fts_res = sync_knowledge_index(force=False)
+                if fts_res.get("ok"):
+                    summary.append(
+                        f"- FTS5: cập nhật {fts_res.get('indexed_files', 0)} file, gỡ {fts_res.get('removed_files', 0)} file."
+                    )
+                else:
+                    summary.append(f"- FTS5: {fts_res.get('error') or 'bỏ qua'}.")
+
+                sync_script = BASE_DIR / "modules" / "sync_drive.py"
+                if sync_script.is_file():
+                    proc = subprocess.run(
+                        [self._python(), str(sync_script), "push"],
+                        cwd=str(BASE_DIR),
+                        capture_output=True,
+                        text=True,
+                        timeout=120,
+                        check=False,
+                    )
+                    if proc.returncode == 0:
+                        summary.append("- Tri thức (knowledge/): đẩy lên Drive thành công.")
+                    else:
+                        err = config.redact((proc.stderr or proc.stdout or "").strip())
+                        summary.append(f"- Tri thức (knowledge/): lỗi ({err[:250]}).")
+                else:
+                    summary.append("- Tri thức (knowledge/): không tìm thấy modules/sync_drive.py.")
+
+                try:
+                    from modules.update_drive import sync_handoff_with_drive
+
+                    h_res = sync_handoff_with_drive()
+                    summary.append(f"- HANDOFF: {h_res.get('message', 'đã xử lý')}.")
+                except Exception as exc:
+                    summary.append(f"- HANDOFF: lỗi ({config.redact(str(exc))}).")
+
+                self.tg.send(chat_id, "Kết quả chốt phiên:\n" + "\n".join(summary))
+            except Exception as exc:
+                log.exception("Lỗi chốt phiên")
+                self.tg.send(chat_id, f"Chốt phiên lỗi: {config.redact(str(exc))}")
             finally:
                 self.update_lock.release()
 
@@ -621,24 +861,35 @@ class CrazyTopBot:
         if ext != ".txt":
             self.tg.send(chat_id, "Chỉ nhận ảnh (.jpg/.png/.webp) và file .txt.")
             return
-        alias = parse_alias(msg.get("caption"))
-        if not alias:
-            self.tg.send(chat_id, "Hãy gửi lại file .txt kèm caption 1 (Chrome), 2 (Cốc Cốc) hoặc 12 (cả hai) để mình biết lưu vào đâu.")
-            return
         safe = safe_txt_name(name)
         if not safe:
             self.tg.send(chat_id, "Tên file không hợp lệ.")
             return
         try:
             data = self.tg.download_bytes(doc["file_id"], MAX_TXT_BYTES)
-            data.decode("utf-8-sig")  # kiểm tra đúng là văn bản UTF-8
+            text_content = data.decode("utf-8-sig")  # kiểm tra đúng là văn bản UTF-8
         except UnicodeDecodeError:
             self.tg.send(chat_id, "File không phải văn bản UTF-8, không lưu.")
             return
         except TelegramError as exc:
             self.tg.send(chat_id, f"Không tải được file: {exc}")
             return
-        lines = len([ln for ln in data.decode("utf-8-sig").splitlines() if ln.strip()])
+
+        caption = msg.get("caption") or ""
+        alias = parse_alias(caption)
+        if not alias:
+            urls = brain.extract_video_urls(text_content)
+            if urls:
+                batch_dir = config.DOWNLOADS_DIR / "batch_inputs"
+                batch_dir.mkdir(parents=True, exist_ok=True)
+                dest = batch_dir / f"{time.strftime('%Y%m%d_%H%M%S')}_{safe}"
+                dest.write_bytes(data)
+                audio_only = brain.wants_audio_only(caption) or ("mp3" in caption.lower())
+                return self.enqueue_video_batch(chat_id, str(dest), audio_only=audio_only)
+            self.tg.send(chat_id, "Hãy gửi lại file .txt kèm caption 1 (Chrome), 2 (Cốc Cốc) hoặc 12 (cả hai) — hoặc gửi file .txt chứa danh sách link video.")
+            return
+
+        lines = len([ln for ln in text_content.splitlines() if ln.strip()])
         out = []
         for br in ALIASES[alias]:
             existed = backup_then_write(config.DATA_DIR / br / safe, data)
@@ -655,9 +906,9 @@ class CrazyTopBot:
             except Exception as exc:
                 log.exception("Lỗi trò chuyện với Ollama")
                 reply = f"Lỗi khi xử lý: {config.redact(str(exc))}"
-        history.append({"role": "user", "content": text})
-        history.append({"role": "assistant", "content": reply})
-        del history[:-20]
+            history.append({"role": "user", "content": text})
+            history.append({"role": "assistant", "content": reply})
+            del history[:-20]
         try:
             self.tg.send(chat_id, reply)
         except TelegramError as exc:
@@ -679,7 +930,7 @@ class CrazyTopBot:
             signaled = event.wait(timeout=timeout_sec)
             with self.confirm_lock:
                 record = self.pending_confirms.pop(chat_id, None)
-                approved = bool(record and record["approved"]) if signaled else False
+            approved = bool(record and record["approved"]) if signaled else False
             if not signaled:
                 self.tg.send(chat_id, f"Hết {timeout_sec}s chưa thấy phản hồi, đã hủy ghi tệp '{rel_name}'.")
             return approved
@@ -716,7 +967,7 @@ def setup_logging() -> None:
     for h in handlers:
         h.setFormatter(fmt)
         h.addFilter(_RedactFilter())
-        logging.getLogger().addHandler(h)
+    logging.getLogger().addHandler(h)
     logging.getLogger().setLevel(logging.INFO)
     logging.getLogger("urllib3").setLevel(logging.WARNING)
 

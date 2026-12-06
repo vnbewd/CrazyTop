@@ -30,3 +30,10 @@ merged_groups.txt
 # Sao lưu
 backup*/
 old_backup/
+token_drive.json
+*.token
+credentials.json
+client_secret*.json
+data/chrome/da_dang.txt
+data/chrome/groups.txt
+data/coccoc/groups.txt

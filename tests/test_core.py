@@ -141,3 +141,107 @@ def test_merge_normalize_group_url():
     assert merge_groups.normalize_group_url("https://m.facebook.com/groups/ABC/?x=1") == "https://www.facebook.com/groups/abc/"
     assert merge_groups.normalize_group_url("https://www.facebook.com/groups/joins/") is None
     assert merge_groups.normalize_group_url("# note") is None
+
+
+def test_post_fb_never_uses_legacy_main(tmp_path):
+    import brain
+
+    assert brain.resolve_script("POST_FB", {}) == "modules/fb_poster.py"
+    assert brain.resolve_script("POST_FB", {"POST_FB": {"script": "main.py"}}) == "modules/fb_poster.py"
+    assert brain.resolve_script("POST_FB", {"POST_FB": {"script": "modules/fb_poster.py"}}) == "modules/fb_poster.py"
+
+
+def test_long_term_memory_skips_files_with_token(tmp_path, monkeypatch):
+    from modules import long_term_memory as ltm
+
+    kd = tmp_path / "knowledge"
+    (kd / "coding").mkdir(parents=True)
+    (kd / "coding" / "ok.md").write_text("ghi chu playwright binh thuong", encoding="utf-8")
+    (kd / "coding" / "bad.py").write_text('TOKEN = "123456789:' + "A" * 35 + '"', encoding="utf-8")
+    monkeypatch.setattr(ltm, "KNOWLEDGE_DIR", kd)
+    monkeypatch.setattr(ltm, "DB_PATH", tmp_path / "m.db")
+    res = ltm.sync_knowledge_index(force=True)
+    assert res["ok"] and res["indexed_files"] == 1
+    assert ltm.search_knowledge_fts("playwright")
+    assert not ltm.search_knowledge_fts("TOKEN")
+
+
+def test_task_manager_paths_are_project_relative():
+    from modules import task_manager as tm
+
+    assert "JARVIS_AI" not in tm.DB_PATH or tm.DB_PATH.startswith(tm.BASE_DIR)
+
+
+# ----------------------------------------------------------------- Ollama tools gốc
+class _Resp:
+    def __init__(self, data, status=200, text=""):
+        self._d, self.status_code, self.text = data, status, text
+
+    def json(self):
+        return self._d
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            import requests
+
+            raise requests.HTTPError(f"HTTP {self.status_code}")
+
+
+def _native_env(monkeypatch, responses):
+    import brain
+
+    sent = []
+
+    def fake_post(url, json=None, timeout=None):
+        sent.append(json)
+        return responses.pop(0)
+
+    monkeypatch.setattr(brain.requests, "post", fake_post)
+    monkeypatch.setattr(brain, "_native_supported", True)
+    monkeypatch.setattr(brain, "USE_NATIVE_TOOLS", True)
+    monkeypatch.setattr(brain, "build_system_prompt", lambda u, native_tools=False: "sys")
+    return brain, sent
+
+
+def test_native_tool_call_then_answer(monkeypatch):
+    calls = []
+    call = {"function": {"name": "read_notes", "arguments": {"limit": 2}}}
+    brain, sent = _native_env(monkeypatch, [
+        _Resp({"message": {"role": "assistant", "content": "", "tool_calls": [call]}}),
+        _Resp({"message": {"role": "assistant", "content": "Xong rồi"}}),
+    ])
+    monkeypatch.setitem(brain.TOOLS, "read_notes", lambda limit=1, tag=None: calls.append(limit) or '{"ok": true}')
+    assert brain.chat_with_ollama("xem ghi chú", []) == "Xong rồi"
+    assert calls == [2]
+    assert sent[0]["tools"] and "format" not in sent[0]
+    assert sent[1]["messages"][-1]["role"] == "tool"
+
+
+def test_native_ignores_model_supplied_confirm_callback(monkeypatch):
+    seen = {}
+    call = {"function": {"name": "write_file", "arguments": {"path": "a.txt", "content": "x", "confirm_callback": "evil"}}}
+    brain, _ = _native_env(monkeypatch, [
+        _Resp({"message": {"content": "", "tool_calls": [call]}}),
+        _Resp({"message": {"content": "ok"}}),
+    ])
+    monkeypatch.setitem(brain.TOOLS, "write_file", lambda **kw: seen.update(kw) or '{"ok": false}')
+    brain.chat_with_ollama("ghi", [], confirm_callback=lambda *a: False)
+    assert callable(seen["confirm_callback"]) and seen["confirm_callback"] != "evil"
+
+
+def test_native_falls_back_when_model_has_no_tools(monkeypatch):
+    brain, sent = _native_env(monkeypatch, [
+        _Resp({}, status=400, text='{"error":"registry.ollama.ai/x does not support tools"}'),
+        _Resp({"message": {"content": '{"action": "final", "answer": "Chào"}'}}),
+    ])
+    assert brain.chat_with_ollama("chào", []) == "Chào"
+    assert brain._native_supported is False
+    assert sent[1].get("format") == "json"
+
+
+def test_native_step_limit(monkeypatch):
+    call = {"function": {"name": "list_dir", "arguments": {}}}
+    brain, sent = _native_env(monkeypatch, [_Resp({"message": {"content": "", "tool_calls": [call]}}) for _ in range(10)])
+    monkeypatch.setitem(brain.TOOLS, "list_dir", lambda path=".": '{"ok": true}')
+    assert "giới hạn" in brain.chat_with_ollama("lặp", [])
+    assert len(sent) == brain.MAX_AGENT_STEPS

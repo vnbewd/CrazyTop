@@ -136,3 +136,13 @@ def test_cli_accepts_groups_file_and_threadpool_imported():
     src = inspect.getsource(fp.main)
     assert "--groups-file" in src
     assert hasattr(fp, "ThreadPoolExecutor")
+
+
+def test_has_shared_source(tmp_path):
+    from modules.fb_poster import has_shared_source
+
+    assert not has_shared_source(tmp_path)
+    (tmp_path / "merged_groups.txt").write_text("\n \n")
+    assert not has_shared_source(tmp_path)
+    (tmp_path / "merged_groups.txt").write_text("https://facebook.com/groups/1\n")
+    assert has_shared_source(tmp_path)

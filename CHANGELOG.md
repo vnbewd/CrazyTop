@@ -1,5 +1,18 @@
 # Nhật ký thay đổi
 
+## [0.6.0] - 2026-12-06
+- Lịch tự chạy `/lich them|xoa|tat|bat|baocao` và báo cáo `/baocao` (tự gửi 08:00, 20:00): `modules/scheduler.py`, dữ liệu `data/schedule.json`.
+
+## [0.5.0] - 2026-12-06
+- LLM gọi công cụ bằng `tools` gốc của Ollama (`OLLAMA_NATIVE_TOOLS`), tự lùi về cách JSON cũ nếu model không hỗ trợ; model không được tự đưa hàm xác nhận ghi tệp.
+- Bot ghi mọi tác vụ vào SQLite (`task_manager`); `/dung` đánh dấu tác vụ `paused`.
+- `OLLAMA_TIMEOUT_SEC` cấu hình được.
+
+## [0.4.0] - 2026-12-06
+- Nhập agent_router, planner, post_verifier, long_term_memory, task_manager, tools_registry từ phiên chat khác.
+- `.bat` chạy `modules/fb_poster.py`; không chia chẵn/lẻ danh sách nhóm chọn tay; POST_FB không dùng `main.py` cũ.
+- Sửa log bot không ghi file; bỏ đường dẫn cứng; chỉ mục tri thức bỏ qua file có token.
+
 ## v0.3.0
 ### Gọn mã
 - `modules/common.py`: gom các hàm trước đây chép lặp ở 2-3 file (`normalize_text`, `clean_group_url`, `load_urls_from_file`, `browser_slug`, `get_profile_dir`, `get_executable_path`). Xóa khoảng 150 dòng trùng lặp ở `find_joined_groups`, `find_unjoined_groups`, `merge_groups`.
