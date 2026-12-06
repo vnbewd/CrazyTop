@@ -1,130 +1,26 @@
 import argparse
 import os
 import re
-import unicodedata
+import sys
 from urllib.parse import quote_plus
 from playwright.sync_api import sync_playwright
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 JOINED_FILE = os.path.join(ROOT_DIR, "joined_groups.txt")
-
-KEYWORD_EXPANSIONS = {
-    "bat dong san": [
-        "bat dong san",
-        "bds",
-        "nha dat",
-        "dat nen",
-        "dat tho cu",
-        "can ho",
-        "chung cu",
-        "biet thu",
-        "nha pho",
-        "cho thue nha",
-        "mua ban nha",
-        "muabanre",
-        "raovat",
-        "hai phong",
-    ],
-    "bds": [
-        "bat dong san",
-        "bds",
-        "nha dat",
-        "dat nen",
-        "can ho",
-        "chung cu",
-        "biet thu",
-        "nha pho",
-        "muabanre",
-        "raovat",
-    ],
-    "nha dat": [
-        "bat dong san",
-        "bds",
-        "nha dat",
-        "dat nen",
-        "dat tho cu",
-        "can ho",
-        "chung cu",
-        "biet thu",
-        "nha pho",
-        "mua ban nha",
-        "muabanre",
-        "raovat",
-    ],
-}
-
-
-def browser_slug(browser_name: str) -> str:
-    b = (browser_name or "chrome").strip().lower()
-    if b in {"coccoc", "cốc cốc", "coc coc"}:
-        return "coccoc"
-    return "chrome"
-
+if ROOT_DIR not in sys.path:  # để chạy được cả bằng `python modules/xxx.py`
+    sys.path.insert(0, ROOT_DIR)
+from modules.common import (  # noqa: E402
+    browser_slug,
+    clean_group_url,
+    expand_keyword,
+    get_executable_path,
+    get_profile_dir,
+    load_urls_from_file,
+    normalize_text,
+)
 
 def default_output_for_browser(browser_name: str) -> str:
     return os.path.join(ROOT_DIR, f"joined_{browser_slug(browser_name)}.txt")
-
-
-def normalize_text(text: str) -> str:
-    text = unicodedata.normalize("NFC", text or "")
-    text = text.replace("\u0111", "d").replace("\u0110", "D")
-    text = unicodedata.normalize("NFD", text)
-    text = "".join(ch for ch in text if unicodedata.category(ch) != "Mn")
-    text = re.sub(r"[^a-z0-9\s]+", " ", text.lower())
-    return re.sub(r"\s+", " ", text).strip()
-
-
-def clean_group_url(href: str) -> str | None:
-    if not href or "/groups/" not in href:
-        return None
-    full_url = href if href.startswith("http") else f"https://www.facebook.com{href}"
-    full_url = full_url.split("?")[0].split("#")[0]
-    m = re.match(r"^(https?://(?:www\.|m\.)?facebook\.com/groups/[^/]+)", full_url)
-    if not m:
-        return None
-    base = m.group(1).replace("://m.facebook.com/", "://www.facebook.com/").lower()
-    slug = base.rstrip("/").split("/")[-1]
-    if slug in {"joins", "discover", "feed", "create", "category", "categories", "search"}:
-        return None
-    if not base.endswith("/"):
-        base += "/"
-    return base
-
-
-def get_profile_dir(browser_name: str) -> str:
-    b = browser_slug(browser_name)
-    profiles_root = os.path.join(ROOT_DIR, "profiles")
-    if b == "coccoc":
-        for candidate in ["coccoc", "coccoc_profile"]:
-            p = os.path.join(profiles_root, candidate)
-            if os.path.isdir(p):
-                return p
-        return os.path.join(profiles_root, "coccoc")
-    for candidate in ["chrome", "chrome_profile"]:
-        p = os.path.join(profiles_root, candidate)
-        if os.path.isdir(p):
-            return p
-    return os.path.join(profiles_root, "chrome")
-
-
-def get_executable_path(browser_name: str) -> str | None:
-    b = browser_slug(browser_name)
-    if b == "coccoc":
-        candidates = [
-            r"C:\Program Files\CocCoc\Browser\Application\browser.exe",
-            r"C:\Program Files (x86)\CocCoc\Browser\Application\browser.exe",
-            os.path.expandvars(r"%LOCALAPPDATA%\CocCoc\Browser\Application\browser.exe"),
-        ]
-    else:
-        candidates = [
-            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-            r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-            os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"),
-        ]
-    for path in candidates:
-        if path and os.path.exists(path):
-            return path
-    return None
 
 
 JS_COLLECT_JOINED_GROUPS = r"""() => {
@@ -168,9 +64,10 @@ def matches_search_keyword(item: dict, keyword: str, strict: bool = False) -> bo
     if strict:
         return False
 
-    variants = list(KEYWORD_EXPANSIONS.get(kw_norm, []))
+    # Từ khóa mở rộng lấy từ keywords.json (dùng chung với merge_groups và fb_poster)
+    variants = list(expand_keyword(keyword))
     if "dat" in tokens or "nha" in tokens or "bds" in tokens:
-        variants.extend(["nha dat", "dat nen", "bds", "bat dong san", "can ho", "chung cu", "biet thu", "nha pho"])
+        variants.extend(expand_keyword("bds"))
 
     for phrase in variants:
         p_norm = normalize_text(phrase)
@@ -189,15 +86,7 @@ def matches_search_keyword(item: dict, keyword: str, strict: bool = False) -> bo
 
 
 def load_existing_set(path: str) -> set[str]:
-    existing: set[str] = set()
-    if not path or not os.path.exists(path):
-        return existing
-    with open(path, "r", encoding="utf-8", errors="ignore") as f:
-        for line in f:
-            u = clean_group_url(line.strip())
-            if u:
-                existing.add(u)
-    return existing
+    return set(load_urls_from_file(path))
 
 
 def run_joined_finder(

@@ -1,5 +1,17 @@
 # Nhật ký thay đổi
 
+## v0.3.0
+### Gọn mã
+- `modules/common.py`: gom các hàm trước đây chép lặp ở 2-3 file (`normalize_text`, `clean_group_url`, `load_urls_from_file`, `browser_slug`, `get_profile_dir`, `get_executable_path`). Xóa khoảng 150 dòng trùng lặp ở `find_joined_groups`, `find_unjoined_groups`, `merge_groups`.
+- `keywords.json`: một danh sách từ khóa mở rộng duy nhất (trước đây có 3 danh sách khác nhau ở `find_joined_groups`, `merge_groups`, `fb_poster`). Sửa file này để thêm/bớt từ, không cần sửa code.
+### Thay đổi hành vi (có chủ đích)
+- Từ khóa "can ho", "chung cu", "dat nen" nay mở rộng giống nhau ở cả ba module (trước đây chỉ `fb_poster` làm vậy).
+- `fb_poster` khi lọc theo từ khóa BĐS nay cũng khớp thêm: biệt thự, nhà phố, cho thuê nhà, đất thổ cư, muabanre, raovat, hải phòng (các từ này vốn có ở hai module kia). Muốn chặt hơn thì xóa bớt trong `keywords.json`.
+- `merge_groups` báo số nhóm ID số mà link không cho biết chủ đề; `fb_poster` vẫn kiểm tra tên nhóm trên trang trước khi đăng.
+### Khác
+- `.env.example` và HANDOFF ghi giá trị chủ dự án chọn: nghỉ 30s, 50 bài/trình duyệt/ngày.
+- 81 kiểm thử; thêm kiểm thử chạy từng script độc lập từ thư mục bất kỳ (đúng cách `brain` gọi).
+
 ## v0.2.0
 ### Bảo mật
 - Token và user id chuyển sang `.env`; thiếu cấu hình thì bot không chạy (trước đây `ALLOWED_USER_ID=0` là mở cho mọi người).

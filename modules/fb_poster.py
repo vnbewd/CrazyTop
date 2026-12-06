@@ -2,6 +2,7 @@ import argparse
 import json
 import os
 import random
+import sys
 import threading
 import time
 import traceback
@@ -13,47 +14,11 @@ from dotenv import load_dotenv
 from playwright.sync_api import sync_playwright
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:  # để chạy được cả bằng `python modules/fb_poster.py`
+    sys.path.insert(0, str(ROOT_DIR))
+from modules.common import expand_keyword  # noqa: E402
 LOGS_DIR = ROOT_DIR / "logs"
 ERROR_LOG = LOGS_DIR / "error.log"
-
-BDS_ANCHORS = {
-    "bds",
-    "bđs",
-    "bất động sản",
-    "bat dong san",
-    "nhà đất",
-    "nha dat",
-    "đất nền",
-    "dat nen",
-    "chung cư",
-    "chung cu",
-    "căn hộ",
-    "can ho",
-}
-
-BDS_EXPANSIONS = [
-    "bds",
-    "bđs",
-    "bất động sản",
-    "bat dong san",
-    "nhà đất",
-    "nha dat",
-    "đất nền",
-    "dat nen",
-    "chung cư",
-    "chung cu",
-    "căn hộ",
-    "can ho",
-    "cho thuê",
-    "cho thue",
-    "mua bán nhà",
-    "mua ban nha",
-    "môi giới",
-    "moi gioi",
-    "dự án",
-    "du an",
-]
-
 
 def write_error_log(context: str, exc: Exception) -> None:
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
@@ -69,6 +34,7 @@ def strip_accents(text: str) -> str:
 
 
 def build_filter_terms(keyword: str) -> list[str]:
+    """Từ khóa người dùng + bản bỏ dấu + các từ mở rộng trong keywords.json (nếu là từ khóa gốc)."""
     kw = (keyword or "").strip().lower()
     if not kw:
         return []
@@ -76,13 +42,9 @@ def build_filter_terms(keyword: str) -> list[str]:
     kw_no_acc = strip_accents(kw)
     if kw_no_acc and kw_no_acc not in terms:
         terms.append(kw_no_acc)
-    if kw in BDS_ANCHORS or kw_no_acc in BDS_ANCHORS:
-        for extra in BDS_EXPANSIONS:
-            if extra not in terms:
-                terms.append(extra)
-            extra_no_acc = strip_accents(extra)
-            if extra_no_acc not in terms:
-                terms.append(extra_no_acc)
+    for extra in expand_keyword(kw):
+        if extra not in terms:
+            terms.append(extra)
     return terms
 
 

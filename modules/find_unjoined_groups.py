@@ -2,24 +2,27 @@ import argparse
 import os
 import random
 import re
+import sys
 import time
-import unicodedata
 from urllib.parse import quote_plus
 from playwright.sync_api import sync_playwright
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT_DIR not in sys.path:  # để chạy được cả bằng `python modules/xxx.py`
+    sys.path.insert(0, ROOT_DIR)
+from modules.common import (  # noqa: E402
+    browser_slug,
+    clean_group_url,
+    get_executable_path,
+    get_profile_dir,
+    load_urls_from_file,
+    normalize_text,
+)
 UNJOINED_FILE = os.path.join(ROOT_DIR, "unjoined_groups.txt")
 # Nghỉ giữa hai lần xin tham gia nhóm (giây). Chỉnh trong .env: JOIN_DELAY_MIN / JOIN_DELAY_MAX
 JOIN_DELAY_MIN = float(os.getenv("JOIN_DELAY_MIN", "20"))
 JOIN_DELAY_MAX = float(os.getenv("JOIN_DELAY_MAX", "60"))
 JOINED_FILE = os.path.join(ROOT_DIR, "joined_groups.txt")
-
-
-def browser_slug(browser_name: str) -> str:
-    b = (browser_name or "chrome").strip().lower()
-    if b in {"coccoc", "cốc cốc", "coc coc"}:
-        return "coccoc"
-    return "chrome"
 
 
 def default_output_for_browser(browser_name: str) -> str:
@@ -30,88 +33,12 @@ def default_joined_for_browser(browser_name: str) -> str:
     return os.path.join(ROOT_DIR, f"joined_{browser_slug(browser_name)}.txt")
 
 
-def normalize_text(text: str) -> str:
-    text = unicodedata.normalize("NFC", text or "")
-    text = text.replace("\u0111", "d").replace("\u0110", "D")
-    text = unicodedata.normalize("NFD", text)
-    text = "".join(ch for ch in text if unicodedata.category(ch) != "Mn")
-    text = re.sub(r"[^a-z0-9\s]+", " ", text.lower())
-    return re.sub(r"\s+", " ", text).strip()
-
-
-def clean_group_url(href: str) -> str | None:
-    if not href or "/groups/" not in href:
-        return None
-    full_url = href if href.startswith("http") else f"https://www.facebook.com{href}"
-    full_url = full_url.split("?")[0].split("#")[0]
-    m = re.match(r"^(https?://(?:www\.|m\.)?facebook\.com/groups/[^/]+)", full_url)
-    if not m:
-        return None
-    base = m.group(1).replace("://m.facebook.com/", "://www.facebook.com/").lower()
-    slug = base.rstrip("/").split("/")[-1]
-    if slug in {"joins", "discover", "feed", "create", "category", "categories", "search"}:
-        return None
-    if not base.endswith("/"):
-        base += "/"
-    return base
-
-
-def load_urls_from_file(file_path: str) -> list[str]:
-    urls: list[str] = []
-    seen: set[str] = set()
-    if not file_path or not os.path.exists(file_path):
-        return urls
-    with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
-        for line in f:
-            u = clean_group_url(line.strip())
-            if u and u not in seen:
-                seen.add(u)
-                urls.append(u)
-    return urls
-
-
 def load_joined_urls(browser_name: str, joined_path: str | None = None) -> set[str]:
     known: set[str] = set()
     for p in [joined_path, default_joined_for_browser(browser_name), JOINED_FILE]:
         if p:
             known.update(load_urls_from_file(p))
     return known
-
-
-def get_profile_dir(browser_name: str) -> str:
-    b = browser_slug(browser_name)
-    profiles_root = os.path.join(ROOT_DIR, "profiles")
-    if b == "coccoc":
-        for candidate in ["coccoc", "coccoc_profile"]:
-            p = os.path.join(profiles_root, candidate)
-            if os.path.isdir(p):
-                return p
-        return os.path.join(profiles_root, "coccoc")
-    for candidate in ["chrome", "chrome_profile"]:
-        p = os.path.join(profiles_root, candidate)
-        if os.path.isdir(p):
-            return p
-    return os.path.join(profiles_root, "chrome")
-
-
-def get_executable_path(browser_name: str) -> str | None:
-    b = browser_slug(browser_name)
-    if b == "coccoc":
-        candidates = [
-            r"C:\Program Files\CocCoc\Browser\Application\browser.exe",
-            r"C:\Program Files (x86)\CocCoc\Browser\Application\browser.exe",
-            os.path.expandvars(r"%LOCALAPPDATA%\CocCoc\Browser\Application\browser.exe"),
-        ]
-    else:
-        candidates = [
-            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-            r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-            os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"),
-        ]
-    for path in candidates:
-        if path and os.path.exists(path):
-            return path
-    return None
 
 
 JS_COLLECT_CANDIDATE_GROUPS = r"""() => {

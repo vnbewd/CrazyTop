@@ -1,7 +1,7 @@
 import argparse
 import os
 import re
-import unicodedata
+import sys
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_OUTPUT = os.path.join(ROOT_DIR, "merged_groups.txt")
@@ -9,22 +9,9 @@ DEFAULT_INPUTS = [
     os.path.join(ROOT_DIR, "joined_groups.txt"),
     os.path.join(ROOT_DIR, "unjoined_groups.txt"),
 ]
-
-KEYWORD_SYNONYMS = {
-    "bat dong san": ["bds", "nha dat", "dat nen", "can ho", "chung cu", "biet thu", "cho thue nha", "mua ban nha", "hai phong", "muabanre", "raovat"],
-    "bds": ["bat dong san", "nha dat", "dat nen", "can ho", "chung cu", "biet thu", "hai phong", "muabanre", "raovat"],
-    "nha dat": ["bat dong san", "bds", "dat nen", "can ho", "chung cu", "mua ban nha", "hai phong", "muabanre", "raovat"],
-}
-
-
-def normalize_text(text: str) -> str:
-    text = unicodedata.normalize("NFC", text or "")
-    text = text.replace("\u0111", "d").replace("\u0110", "D")
-    text = unicodedata.normalize("NFD", text)
-    text = "".join(ch for ch in text if unicodedata.category(ch) != "Mn")
-    text = re.sub(r"[^a-z0-9\s]+", " ", text.lower())
-    return re.sub(r"\s+", " ", text).strip()
-
+if ROOT_DIR not in sys.path:  # để chạy được cả bằng `python modules/xxx.py`
+    sys.path.insert(0, ROOT_DIR)
+from modules.common import RESERVED_SLUGS, expand_keyword, normalize_text  # noqa: E402
 
 def normalize_group_url(raw_line: str) -> str | None:
     line = (raw_line or "").strip()
@@ -37,11 +24,11 @@ def normalize_group_url(raw_line: str) -> str | None:
         base = re.sub(r"://(?:m|mbasic)\.facebook\.com/", "://www.facebook.com/", base, flags=re.IGNORECASE)
         base = base.rstrip("/").lower()
         slug = base.split("/")[-1]
-        if slug in {"joins", "discover", "feed", "create", "category", "categories", "search"}:
+        if slug in RESERVED_SLUGS:
             return None
         return base + "/"
     if re.fullmatch(r"[A-Za-z0-9._-]+", line):
-        if line.lower() in {"joins", "discover", "feed", "create", "category", "categories", "search"}:
+        if line.lower() in RESERVED_SLUGS:
             return None
         return f"https://www.facebook.com/groups/{line.lower()}/"
     return None
@@ -62,7 +49,7 @@ def matches_keyword(group_url: str, keyword: str, strict_keyword: bool = False) 
     tokens = [tok for tok in kw_norm.split(" ") if tok]
     if all(tok in url_spaced for tok in tokens):
         return True
-    for syn in KEYWORD_SYNONYMS.get(kw_norm, []):
+    for syn in expand_keyword(keyword):
         syn_compact = syn.replace(" ", "")
         if syn in url_spaced or (syn_compact and syn_compact in url_compact):
             return True
@@ -76,6 +63,8 @@ def merge_group_files(input_files: list[str], output_file: str, keyword: str = "
     invalid_count = 0
     dup_count = 0
     filtered_out = 0
+    unverified_numeric = 0
+    kw_active = bool(keyword and keyword.strip().lower() not in {"", "(tat ca)", "tat ca", "all"})
 
     for fpath in input_files:
         if not fpath or not os.path.exists(fpath):
@@ -98,6 +87,8 @@ def merge_group_files(input_files: list[str], output_file: str, keyword: str = "
                     continue
                 seen.add(norm_url)
                 merged.append(norm_url)
+                if kw_active and not strict_keyword and norm_url.rstrip("/").split("/")[-1].isdigit():
+                    unverified_numeric += 1
 
     os.makedirs(os.path.dirname(os.path.abspath(output_file)), exist_ok=True)
     with open(output_file, "w", encoding="utf-8") as f:
@@ -107,6 +98,11 @@ def merge_group_files(input_files: list[str], output_file: str, keyword: str = "
     print(f"[merge_groups] ROOT_DIR = {ROOT_DIR}")
     print(f"[merge_groups] Đọc {total_raw} dòng -> trùng {dup_count}, không hợp lệ {invalid_count}, lệch từ khóa {filtered_out}")
     print(f"[merge_groups] Đã lưu {len(merged)} link nhóm sạch vào {output_file}")
+    if unverified_numeric:
+        print(
+            f"[merge_groups] Lưu ý: {unverified_numeric} nhóm dùng ID số không kiểm tra được từ khóa qua link; "
+            "fb_poster sẽ kiểm tra tên nhóm trên trang trước khi đăng (hoặc dùng --strict-keyword để loại chúng)."
+        )
     return merged
 
 
