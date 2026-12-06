@@ -8,13 +8,41 @@ MEMORY_FILE = BASE_DIR / "memory_notes.json"
 MAX_CHARS = 3000
 MAX_WRITE_CHARS = 8000
 
+# Mô hình AI chỉ được đọc/ghi dữ liệu, không được đụng vào bí mật hay mã chạy.
+BLOCKED_DIRS = {"venv", ".venv", ".git", "profiles", "__pycache__"}
+BLOCKED_READ_SUFFIXES = {".env", ".pem", ".key", ".pyc", ".pfx"}
+BLOCKED_READ_NAMES = {"rclone.conf"}
+BLOCKED_WRITE_SUFFIXES = {
+    ".py", ".pyw", ".bat", ".cmd", ".ps1", ".sh", ".exe", ".dll", ".js", ".vbs", ".env",
+}
 
-def _resolve_safe_path(rel_path: str) -> tuple[bool, Path | str]:
-    """Đảm bảo đường dẫn luôn nằm trong BASE_DIR."""
+
+def _is_blocked(target: Path, for_write: bool) -> str | None:
+    """Trả về lý do từ chối nếu đường dẫn thuộc nhóm nhạy cảm, ngược lại None."""
+    try:
+        rel_parts = target.relative_to(BASE_DIR).parts
+    except ValueError:
+        return "Đường dẫn nằm ngoài dự án."
+    if any(part.lower() in BLOCKED_DIRS for part in rel_parts):
+        return "Thư mục này bị khóa với trợ lý AI."
+    name = target.name.lower()
+    if name.startswith(".env") or name in BLOCKED_READ_NAMES or target.suffix.lower() in BLOCKED_READ_SUFFIXES:
+        return "Tệp chứa bí mật, không được phép truy cập."
+    if for_write and target.suffix.lower() in BLOCKED_WRITE_SUFFIXES:
+        return "Không được ghi vào tệp mã/thực thi."
+    return None
+
+
+def _resolve_safe_path(rel_path: str, for_write: bool = False, check_blocked: bool = False) -> tuple[bool, Path | str]:
+    """Đảm bảo đường dẫn luôn nằm trong BASE_DIR (và không phải tệp nhạy cảm khi check_blocked)."""
     clean_rel = (rel_path or ".").strip().lstrip("/\\")
     target = (BASE_DIR / clean_rel).resolve()
     if target != BASE_DIR and BASE_DIR not in target.parents:
         return False, f"Từ chối truy cập ngoài thư mục cho phép: {rel_path}"
+    if check_blocked:
+        reason = _is_blocked(target, for_write)
+        if reason:
+            return False, f"Từ chối: {reason} ({rel_path})"
     return True, target
 
 
@@ -69,7 +97,7 @@ def list_dir(path: str = ".") -> str:
 
 def read_file(path: str, max_lines: int = 120) -> str:
     """Đọc nội dung tệp văn bản trong phạm vi dự án."""
-    allowed, target = _resolve_safe_path(path)
+    allowed, target = _resolve_safe_path(path, check_blocked=True)
     if not allowed:
         return _result(False, error=str(target), hint="Chỉ đọc tệp nằm trong thư mục dự án.")
 
@@ -114,12 +142,12 @@ def write_file(
     Ghi hoặc nối nội dung vào tệp trong phạm vi dự án, có bước xác nhận từ người dùng.
     mode: 'overwrite' (ghi đè/tạo mới) hoặc 'append' (nối thêm vào cuối).
     """
-    allowed, target = _resolve_safe_path(path)
+    allowed, target = _resolve_safe_path(path, for_write=True, check_blocked=True)
     if not allowed:
         return _result(
             False,
             error=str(target),
-            hint="Chỉ được ghi tệp nằm bên trong thư mục dự án.",
+            hint="Chỉ được ghi tệp dữ liệu (.txt, .md, .json...) bên trong thư mục dự án.",
         )
 
     assert isinstance(target, Path)

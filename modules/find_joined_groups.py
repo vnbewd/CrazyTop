@@ -283,8 +283,10 @@ def run_joined_finder(
         for u in found_urls:
             f.write(u + "\n")
 
+    # Gộp thêm vào danh sách chung (không ghi đè): chạy Chrome rồi Cốc Cốc không làm mất dữ liệu nhau
+    merged_global = list(dict.fromkeys(list(load_existing_set(JOINED_FILE)) + found_urls))
     with open(JOINED_FILE, "w", encoding="utf-8") as jf:
-        for u in found_urls:
+        for u in merged_global:
             jf.write(u + "\n")
 
     print(f"[find_joined_groups] ROOT_DIR = {ROOT_DIR}")
@@ -297,7 +299,7 @@ def run_joined_finder(
 def parse_args():
     parser = argparse.ArgumentParser(description="Tìm danh sách nhóm Facebook đã tham gia theo từng trình duyệt")
     parser.add_argument("--browser", default="chrome", help="chrome hoặc coccoc")
-    parser.add_argument("--limit", type=int, default=10, help="Số lượng nhóm tối đa")
+    parser.add_argument("--limit", type=int, default=0, help="Số lượng nhóm tối đa (0 = không giới hạn)")
     parser.add_argument("-k", "--keyword", default="", help="Từ khóa lọc nhóm đã tham gia")
     parser.add_argument("--output", default="", help="Đường dẫn file xuất riêng (mặc định: joined_<browser>.txt)")
     parser.add_argument("--peer-output", default="", help="File trình duyệt kia để tránh trùng chéo")

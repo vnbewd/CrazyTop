@@ -9,6 +9,9 @@ from playwright.sync_api import sync_playwright
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 UNJOINED_FILE = os.path.join(ROOT_DIR, "unjoined_groups.txt")
+# Nghỉ giữa hai lần xin tham gia nhóm (giây). Chỉnh trong .env: JOIN_DELAY_MIN / JOIN_DELAY_MAX
+JOIN_DELAY_MIN = float(os.getenv("JOIN_DELAY_MIN", "20"))
+JOIN_DELAY_MAX = float(os.getenv("JOIN_DELAY_MAX", "60"))
 JOINED_FILE = os.path.join(ROOT_DIR, "joined_groups.txt")
 
 
@@ -141,7 +144,8 @@ def is_already_joined_in_block(block_text: str) -> bool:
     if not t:
         return False
     has_join_cta = bool(re.search(r"\b(tham gia|join group|join)\b", t))
-    has_joined_label = bool(re.search(r"\b(da tham gia|joined|da gui yeu cau|requested|dang cho duyet|pending|thanh vien|member)\b", t))
+    # Không dùng "thành viên"/"member": chữ này có ở MỌI kết quả (vd "12K thành viên")
+    has_joined_label = bool(re.search(r"\b(da tham gia|joined|da gui yeu cau|requested|dang cho duyet|pending)\b", t))
     return has_joined_label and not has_join_cta
 
 
@@ -317,7 +321,7 @@ def run_finder(
                         print(f"[find_unjoined_groups] -> Bỏ qua (không thấy nút Tham gia hoặc cần câu hỏi): {gurl}")
                 except Exception as exc:
                     print(f"[find_unjoined_groups] -> Lỗi khi mở nhóm {gurl}: {exc}")
-                time.sleep(random.uniform(2.5, 4.5))
+                time.sleep(random.uniform(JOIN_DELAY_MIN, max(JOIN_DELAY_MIN, JOIN_DELAY_MAX)))
             if not from_file:
                 join_page.close()
 

@@ -1,35 +1,36 @@
 # HANDOFF — CrazyTop (`D:\JARVIS_AI`)
 
 ## 1. Mục tiêu & Tổng quan hệ thống
-- **Tool hiện tại:** Trợ lý tự động hóa & điều khiển từ xa qua Telegram chạy trên PC cá nhân (`D:\JARVIS_AI`), kết hợp LLM cục bộ qua Ollama (`qwen2.5:3b` / `qwen2.5:7b`) với các module tự động hóa trình duyệt (Chrome & Cốc Cốc) cho Facebook và quản lý tri thức cá nhân.
-- **Mục tiêu cuối:** Vận hành ổn định liên tục từ xa qua Telegram (nhắn lệnh tự nhiên, gửi ảnh/file/nội dung, chạy file `.bat`, dừng khẩn cấp, nhận báo cáo kết quả) và hỗ trợ sáng tác/quản lý tri thức mượt mà trên máy cá nhân.
+- **Tool hiện tại:** Trợ lý tự động hóa & điều khiển từ xa qua Telegram chạy trên PC cá nhân (`D:\JARVIS_AI`), kết hợp LLM cục bộ qua Ollama (`qwen2.5:3b` mặc định, `qwen2.5:7b` tùy chọn) với các module tự động hóa trình duyệt (Chrome & Cốc Cốc) cho Facebook và quản lý tri thức cá nhân.
+- **Mục tiêu cuối:** Vận hành ổn định liên tục từ xa qua Telegram (nút bấm, gửi ảnh/file/nội dung, chạy file `.bat`, dừng khẩn cấp, nhận báo cáo) và hỗ trợ sáng tác/quản lý tri thức mượt mà trên máy cá nhân.
 
 ## 2. Cấu hình & Môi trường cốt lõi
-- **Thư mục dự án:** `D:\JARVIS_AI` (dùng môi trường ảo `venv`, trên PowerShell ưu tiên `Set-Location D:\JARVIS_AI`).
-- **Telegram Bot:**
-  - `BOT_TOKEN`: `9046457182:AAFClRNL3gJhWZIjhN5Bvlrky183TOMf8oc`
-  - `ALLOWED_USER_ID`: `541277175`
-- **Model AI:** `qwen2.5:3b` (ưu tiên phản hồi nhanh) và `qwen2.5:7b` qua Ollama.
-- **Các file `.bat` hiện có:** `Chay_Ca_2.bat`, `Chay_Chrome.bat`, `Chay_CocCoc.bat` (cùng các file hướng dẫn/xuất tạm `.txt` khi cập nhật code).
+- **Thư mục dự án:** `D:\JARVIS_AI` (dùng `venv`, trên PowerShell ưu tiên `Set-Location D:\JARVIS_AI`). Dự án được quản lý bằng **git**.
+- **Bí mật nằm trong `.env`** (không commit, xem `.env.example`): `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_USER_ID`. Thiếu một trong hai thì bot **từ chối chạy**. KHÔNG ghi token vào mã nguồn, HANDOFF hay file `.txt` gửi qua chat.
+- **Model AI:** `qwen2.5:3b` (mặc định, phản hồi nhanh) qua Ollama; đổi bằng `OLLAMA_MODEL` trong `.env`.
+- **File `.bat`:** `Chay_Ca_2.bat`, `Chay_Chrome.bat`, `Chay_CocCoc.bat`.
+- **Cấu trúc:** `config.py` (đọc .env), `brain.py` (nhận diện ý định + lập kế hoạch lệnh + Ollama), `job_queue.py` (hàng đợi), `reports.py` (báo cáo), `telegram_bot.py`, `tools.py` (5 tool cho LLM), `modules/` (tự động hóa), `tests/`.
 
-## 3. Tiến độ hiện tại
-- **Cầu nối Telegram ↔ Brain (`telegram_bot.py` & `brain.py`):**
-  - Đã nối `telegram_bot.py` với `brain.py` (`chat_with_ollama`, `detect_intent`, `build_module_args`, `run_module`, `run_post_fb_50_50`, `auto_clean_browser_groups`).
-  - Dùng `threading` để chạy tác vụ tự động hóa ở luồng nền, tránh treo bot khi trò chuyện.
-- **Điều khiển file `.bat` & Dừng khẩn cấp:**
-  - Hỗ trợ lệnh `/ca2`, `/chrome`, `/coccoc` để chạy trực tiếp các file `.bat` có sẵn.
-  - Hỗ trợ `/dung` hoặc `/stop` để ngắt các tiến trình module/main và đóng `chrome.exe` / `browser.exe`.
-- **Quản lý dữ liệu từ xa & Báo cáo:**
-  - Sửa nhanh `noidung.txt` qua tin nhắn (`nd 1: ...`, `nd 2: ...`, `nd 12: ...` / `sửa nội dung ...`).
-  - Nhận ảnh (lưu vào `pic\`) và file `.txt` (lưu vào `data\chrome\` hoặc `data\coccoc\`) kèm bí danh caption.
-  - Báo cáo sau tác vụ thống kê số dòng thay đổi ở các file kết quả (`clean_*.txt`, `joined_*.txt`, `unjoined_*.txt`, `data/da_dang.txt`) và trích danh sách mẫu để copy nhanh.
-- **Tải video đa nền tảng & Tách nhạc MP3 (`modules/video_downloader.py`):**
-  - Hỗ trợ tải video `.mp4` và tách nhạc `.mp3` từ Facebook, TikTok, YouTube về `D:\JARVIS_AI\downloads`, nhận diện từ khóa ngắn gọn như `nhạc <link>`, `tách nhạc <link>`, `mp3 <link>`.
-- **Tri thức & Đồng bộ Drive (`modules/update_drive.py` & `modules/sync_drive.py`):**
-  - Tổ chức bộ nhớ trong `D:\JARVIS_AI\knowledge` (`novel`, `coding`, `real_estate`, `workflows`, `general`) và đồng bộ chốt phiên trên Google Drive.
-  - Hỗ trợ lệnh `/update` đẩy file `.py` lên `gdrive:CrazyTop` và kéo `HANDOFF` về `D:\JARVIS_AI`.
+## 3. Tiến độ hiện tại (v0.2.0)
+- **Bot Telegram (`telegram_bot.py`):** menu nút bấm; chỉ nhận chat riêng từ chủ; tin nhắn tự nhiên về đăng bài/tìm nhóm → tóm tắt + nút **Chạy/Hủy** trước khi chạy; `/ca2 /chrome /coccoc`, `/trangthai`, `/dung`, `/update`, `/reset`.
+- **Hàng đợi (`job_queue.py`):** mỗi lúc một việc; dừng khẩn cấp theo cả cây tiến trình; timeout (`JOB_TIMEOUT_SEC`); log mỗi việc ở `logs/jobs/`. Nút "Đóng hết Chrome/Cốc Cốc" tách riêng, có xác nhận.
+- **Dữ liệu từ xa:** `nd 1:/2:/12: ...` sửa `data/<trình duyệt>/noidung.txt` (giữ `.bak`); ảnh → `data/<trình duyệt>/pic/`; `.txt` phải có caption 1/2/12, lưu vào `data/<trình duyệt>/` (giữ `.bak`).
+- **Báo cáo sau tác vụ:** so sánh số dòng `clean_*`, `joined_*`, `unjoined_*`, `groups_*`, `merged_groups.txt`, `data/*/da_dang.txt`, kèm mẫu dòng mới.
+- **Tải video/nhạc:** link Facebook/TikTok/YouTube → chạy qua hàng đợi, gửi file về Telegram nếu ≤ 49 MB (file lớn giữ ở `downloads\`).
+- **Đã sửa lỗi:** `--groups-file` (50/50), `ThreadPoolExecutor` thiếu import, mất nhóm khi lỗi tạm thời (nay thử lại, xóa sau 3 lần), tắt tự xoay vòng đăng lại (`ALLOW_RECYCLE`), trần `MAX_POSTS_PER_DAY`, `joined_groups.txt` không bị ghi đè, nhận diện "đã tham gia" đúng, tri thức/mã/HANDOFF tách thư mục trên Drive.
+- **Drive:** mã → `gdrive:CrazyTop/code`, HANDOFF → `gdrive:CrazyTop`, tri thức → `gdrive:CrazyTop/knowledge`; mọi đồng bộ dùng `--update` (không ghi đè bản mới hơn).
 
 ## 4. Các quyết định quan trọng & Lý do (Không gợi ý lại hướng cũ)
-- **Giữ nguyên cấu trúc thư mục gốc (`D:\JARVIS_AI`, `chrome`, `coccoc`):** Không đổi tên thư mục gốc hay thư mục trình duyệt thành `X`, `1`, `2` trên ổ đĩa để tránh làm hỏng `venv` và các đường dẫn cứng trong script. Thay vào đó, dùng **bí danh `1` (Chrome), `2` (Cốc Cốc), `12` (Cả 2)** ngay trong `telegram_bot.py`.
-- **Ưu tiên `qwen2.5:3b` cho phản hồi nhanh:** Model lớn hơn chạy CPU cao dễ gây trễ/timeout trên máy hiện tại; giữ `qwen2.5:3b` cho tác vụ tương tác/điều khiển nhanh.
-- **Luôn xuất code đầy đủ ra file `.txt` khi cập nhật:** Người dùng muốn nhận bản code hoàn chỉnh kèm sẵn `BOT_TOKEN` và `ALLOWED_USER_ID` qua file `.txt` để tránh lỗi thụt dòng khi sao chép.
+- **Giữ nguyên cấu trúc thư mục gốc (`D:\JARVIS_AI`, `chrome`, `coccoc`):** không đổi tên thành `X`, `1`, `2` trên ổ đĩa để tránh hỏng `venv` và đường dẫn cứng. Dùng **bí danh `1` (Chrome), `2` (Cốc Cốc), `12` (Cả 2)** trong bot.
+- **Ưu tiên `qwen2.5:3b`:** model lớn chạy CPU cao dễ trễ/timeout trên máy hiện tại.
+- **Lệnh chắc chắn dùng nút/lệnh `/`, LLM chỉ để trò chuyện:** việc có hậu quả (đăng bài, xin tham gia nhóm) luôn qua nút xác nhận.
+- **Không đưa token vào code/HANDOFF/`.txt`:** dùng `.env`. Khi cập nhật code vẫn có thể xuất file `.txt`, nhưng không kèm token.
+- **Đăng bài thận trọng:** nghỉ 90–240s giữa các bài, tối đa 15 bài/trình duyệt/ngày, không tự đăng lặp lại cùng nhóm. Tăng dần nếu tài khoản ổn; ưu tiên tài khoản phụ.
+- **AI không được sửa mã:** `tools.py` chặn ghi `.py/.bat/.ps1/.exe/.env` và chặn đọc `.env`, `profiles`, `venv`, `.git`.
+
+## 5. Việc còn lại (đề xuất, theo thứ tự)
+1. Gom hàm chép lặp (`normalize_text`, `clean_group_url`, `get_profile_dir`, `get_executable_path`) vào `modules/common.py`; đưa từ khóa BĐS ra file cấu hình.
+2. `merge_groups`: nhóm có slug là số hiện luôn qua bộ lọc từ khóa; cần kiểm tra tên nhóm thật.
+3. Thiếu `modules/sync_and_split_groups.py` (brain tham chiếu nhưng chưa có trong dự án).
+4. Chuyển tool calling của LLM sang `tools` gốc của Ollama; bộ nhớ dài hạn dùng SQLite.
+5. Lịch chạy định kỳ + báo cáo sáng/tối.

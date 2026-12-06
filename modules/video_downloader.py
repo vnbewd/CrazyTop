@@ -1,5 +1,11 @@
+import argparse
 import os
-import yt_dlp
+import sys
+
+try:
+    import yt_dlp
+except ImportError:  # cho phép import module để kiểm thử khi chưa cài yt-dlp
+    yt_dlp = None
 
 
 def download_video(url: str, output_dir: str = r"D:\JARVIS_AI\downloads", audio_only: bool = False) -> dict:
@@ -29,6 +35,9 @@ def download_video(url: str, output_dir: str = r"D:\JARVIS_AI\downloads", audio_
         }
         ext = ".mp4"
 
+    if yt_dlp is None:
+        return {"ok": False, "file_path": None, "message": "Chưa cài yt-dlp. Chạy: pip install yt-dlp"}
+
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=True)
@@ -49,8 +58,27 @@ def download_video(url: str, output_dir: str = r"D:\JARVIS_AI\downloads", audio_
         }
 
 
-if __name__ == "__main__":
-    mode = input("Chọn chế độ (1 = Video MP4, 2 = Tách nhạc MP3): ").strip()
-    link = input("Dán link Facebook, TikTok hoặc YouTube vào đây: ").strip()
-    res = download_video(link, audio_only=(mode == "2"))
+def _cli() -> int:
+    parser = argparse.ArgumentParser(description="Tải video MP4 hoặc tách nhạc MP3")
+    parser.add_argument("--url", default="", help="Link video (bỏ trống để nhập tay)")
+    parser.add_argument("--audio", action="store_true", help="Chỉ lấy nhạc MP3")
+    parser.add_argument("--out", default=r"D:\JARVIS_AI\downloads", help="Thư mục lưu")
+    args = parser.parse_args()
+
+    if args.url:
+        url, audio = args.url.strip(), args.audio
+    else:
+        mode = input("Chọn chế độ (1 = Video MP4, 2 = Tách nhạc MP3): ").strip()
+        url = input("Dán link Facebook, TikTok hoặc YouTube vào đây: ").strip()
+        audio = mode == "2"
+
+    res = download_video(url, output_dir=args.out, audio_only=audio)
     print(res["message"])
+    if res["ok"] and res["file_path"]:
+        # Dòng đánh dấu để bot Telegram biết file nào cần gửi về
+        print(f"RESULT_FILE={res['file_path']}")
+    return 0 if res["ok"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(_cli())

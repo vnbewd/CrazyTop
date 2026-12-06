@@ -6,6 +6,7 @@ import subprocess
 import traceback
 from datetime import datetime
 import requests
+import config  # noqa: F401  (nạp .env trước khi đọc biến môi trường bên dưới)
 from knowledge_loader import load_tools_index, load_text_knowledge
 
 try:
@@ -23,7 +24,7 @@ ERROR_LOG = os.path.join(LOGS_DIR, "error.log")
 PYTHON_EXE = os.path.join(BASE_DIR, "venv", "Scripts", "python.exe")
 
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434/api/chat")
-OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen2.5:7b")
+OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen2.5:3b")  # 3b: phản hồi nhanh (xem HANDOFF)
 MAX_AGENT_STEPS = 5
 
 
@@ -210,6 +211,12 @@ def detect_intent(user_input: str) -> str:
         return "SYNC_SPLIT_50_50"
     if any(k in text for k in ["tự tham gia", "tham gia luôn", "tham gia nhóm", "vào nhóm", "join nhóm", "auto join", "auto-join", "bỏ qua nhóm đã tham gia", "bỏ qua đã tham gia"]):
         return "FIND_UNJOINED"
+    # "tìm nhóm X đã tham gia" là LIỆT KÊ nhóm đã vào, không phải xin tham gia nhóm mới.
+    # (Trước đây rơi vào nhánh "tham gia" bên dưới và bị hiểu thành FIND_UNJOINED + auto-join.)
+    mentions_joined = any(k in text for k in ["đã tham gia", "joined", "nhóm đã vào"])
+    mentions_skip = any(k in text for k in ["bỏ qua", "chưa tham gia", "unjoined", "tránh trùng"])
+    if mentions_joined and not mentions_skip:
+        return "FIND_JOINED"
     if "tham gia" in text or "join" in text:
         if any(k in text for k in ["danh sách có sẵn", "trong danh sách", "từ danh sách", "file có sẵn", "có sẵn", "bỏ qua", "chưa tham gia", "tìm", "lấy", "quét"]):
             return "FIND_UNJOINED"
@@ -413,35 +420,58 @@ def run_module(script_rel_path: str, extra_args=None):
     subprocess.run(cmd, cwd=BASE_DIR)
 
 
-def auto_clean_browser_groups(intent: str, user_input: str, tools_map: dict):
+DEFAULT_SCRIPTS = {
+    "FIND_JOINED": "modules/find_joined_groups.py",
+    "FIND_UNJOINED": "modules/find_unjoined_groups.py",
+    "MERGE_GROUPS": "modules/merge_groups.py",
+    "SYNC_SPLIT_50_50": "modules/sync_and_split_groups.py",
+}
+
+
+def resolve_script(intent: str, tools_map: dict) -> str:
+    """Tìm script cho một intent: tools_index.json > mặc định (POST_FB: main.py nếu có, không thì fb_poster)."""
+    declared = (tools_map.get(intent) or {}).get("script")
+    if declared:
+        return declared
+    if intent == "POST_FB":
+        return "main.py" if os.path.exists(os.path.join(BASE_DIR, "main.py")) else "modules/fb_poster.py"
+    return DEFAULT_SCRIPTS.get(intent, "")
+
+
+def plan_auto_clean(intent: str, user_input: str, tools_map: dict) -> list[dict]:
+    """Các bước lọc file sạch chạy SAU khi tìm nhóm. Mỗi bước: {title, script, args, requires}."""
     if intent not in {"FIND_JOINED", "FIND_UNJOINED"}:
-        return
+        return []
     if intent == "FIND_UNJOINED" and wants_from_file(user_input):
-        return
-    merge_script = tools_map.get("MERGE_GROUPS", {}).get("script", "modules/merge_groups.py")
-    if not os.path.exists(os.path.join(BASE_DIR, merge_script)):
-        return
+        return []
+    merge_script = resolve_script("MERGE_GROUPS", tools_map)
+    if not merge_script or not os.path.exists(os.path.join(BASE_DIR, merge_script)):
+        return []
 
     raw_browser = extract_browser(user_input) or "chrome"
     browsers = ["chrome", "coccoc"] if raw_browser == "both" else [raw_browser]
     prefix = "joined" if intent == "FIND_JOINED" else "unjoined"
     keyword = extract_keyword(user_input)
 
+    steps = []
     for br in browsers:
         inp_rel = f"{prefix}_{br}.txt"
         out_rel = f"clean_{br}.txt"
-        inp_abs = os.path.join(BASE_DIR, inp_rel)
-        if not os.path.exists(inp_abs):
-            continue
         merge_args = ["--inputs", inp_rel, "--output", out_rel]
         if keyword:
             merge_args.extend(["--keyword", keyword])
-        print(f"[CrazyTop] Tự động lọc file sạch riêng cho {br} -> {out_rel}...")
-        run_module(merge_script, merge_args)
+        steps.append({
+            "title": f"Lọc file sạch {br} -> {out_rel}",
+            "script": merge_script,
+            "args": merge_args,
+            "requires": [inp_rel],  # chỉ chạy nếu bước tìm nhóm đã tạo ra file này
+        })
+    return steps
 
 
-def run_post_fb_50_50(user_input: str, tools_map: dict):
-    poster_script = tools_map.get("POST_FB", {}).get("script", "main.py")
+def plan_post_fb(user_input: str, tools_map: dict) -> list[dict]:
+    """Kế hoạch đăng bài: nếu có groups_chrome.txt và groups_coccoc.txt thì chia tải 50/50."""
+    poster_script = resolve_script("POST_FB", tools_map)
     chrome_list_file = os.path.join(BASE_DIR, "groups_chrome.txt")
     coccoc_list_file = os.path.join(BASE_DIR, "groups_coccoc.txt")
     limit = extract_number(user_input)
@@ -449,20 +479,55 @@ def run_post_fb_50_50(user_input: str, tools_map: dict):
     keyword = extract_keyword(user_input)
 
     if os.path.exists(chrome_list_file) and os.path.exists(coccoc_list_file):
-        print("[CrazyTop] Chế độ chia tải 50/50: Chrome đăng nửa đầu, Cốc Cốc đăng nửa sau.")
+        steps = []
         for br, groups_file in [("chrome", chrome_list_file), ("coccoc", coccoc_list_file)]:
             br_args = ["--browser", br, "--groups-file", groups_file]
             if limit is not None:
-                half_limit = max(1, limit // 2)
-                br_args.extend(["--limit", str(half_limit)])
+                br_args.extend(["--limit", str(max(1, limit // 2))])
             if content:
                 br_args.extend(["--content", content])
             if keyword:
                 br_args.extend(["--keyword", keyword])
-            run_module(poster_script, br_args)
-    else:
-        mod_args = build_module_args("POST_FB", user_input)
-        run_module(poster_script, mod_args)
+            steps.append({"title": f"Đăng bài trên {br} (50/50)", "script": poster_script, "args": br_args, "requires": []})
+        return steps
+    return [{
+        "title": "Đăng bài Facebook",
+        "script": poster_script,
+        "args": build_module_args("POST_FB", user_input),
+        "requires": [],
+    }]
+
+
+def plan_intent(intent: str, user_input: str, tools_map: dict) -> list[dict]:
+    """Biến một intent tự động hóa thành danh sách bước chạy tuần tự. Rỗng nếu không phải intent tự động hóa."""
+    if intent == "POST_FB":
+        return plan_post_fb(user_input, tools_map)
+    if intent in {"SYNC_SPLIT_50_50", "FIND_JOINED", "FIND_UNJOINED", "MERGE_GROUPS"}:
+        script = resolve_script(intent, tools_map)
+        steps = [{
+            "title": f"Chạy {intent}",
+            "script": script,
+            "args": build_module_args(intent, user_input),
+            "requires": [],
+        }]
+        return steps + plan_auto_clean(intent, user_input, tools_map)
+    return []
+
+
+def auto_clean_browser_groups(intent: str, user_input: str, tools_map: dict):
+    for step in plan_auto_clean(intent, user_input, tools_map):
+        if any(not os.path.exists(os.path.join(BASE_DIR, r)) for r in step["requires"]):
+            continue
+        print(f"[CrazyTop] {step['title']}...")
+        run_module(step["script"], step["args"])
+
+
+def run_post_fb_50_50(user_input: str, tools_map: dict):
+    steps = plan_post_fb(user_input, tools_map)
+    if len(steps) > 1:
+        print("[CrazyTop] Chế độ chia tải 50/50: Chrome đăng nửa đầu, Cốc Cốc đăng nửa sau.")
+    for step in steps:
+        run_module(step["script"], step["args"])
 
 
 def main():

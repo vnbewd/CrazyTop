@@ -1,6 +1,32 @@
-﻿venv/
+# Bí mật & cấu hình cục bộ
+.env
+*.env
+!.env.example
+
+# Môi trường & cache
+venv/
+.venv/
 __pycache__/
 *.pyc
-.env
-*.log
+.pytest_cache/
+
+# Dữ liệu chạy / riêng tư
 profiles/
+logs/
+downloads/
+pic/
+data/
+knowledge/
+memory_notes.json
+*.bak
+
+# Danh sách nhóm & kết quả
+joined_*.txt
+unjoined_*.txt
+clean_*.txt
+groups_*.txt
+merged_groups.txt
+
+# Sao lưu
+backup*/
+old_backup/

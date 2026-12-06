@@ -1,11 +1,13 @@
 import argparse
+import json
 import os
 import random
 import threading
 import time
 import traceback
 import unicodedata
-from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
 from pathlib import Path
 from dotenv import load_dotenv
 from playwright.sync_api import sync_playwright
@@ -88,6 +90,13 @@ class _AccountRestricted(Exception):
     pass
 
 
+class _SkipGroup(Exception):
+    """Nhóm không phù hợp (chắc chắn, lâu dài): được phép xóa khỏi danh sách."""
+
+
+MAX_FAILS_BEFORE_REMOVE = 3
+
+
 class FacebookGroupPoster:
     CHO_MARKERS = ["Bán gì đó", "Xe cần bán", "Loại xe", "Nhập giá"]
     PENDING_REVIEW_MARKERS = [
@@ -122,13 +131,17 @@ class FacebookGroupPoster:
         pic_dir=None,
         posted_file=None,
         log_file=None,
-        delay_min=30,
-        delay_max=60,
+        delay_min=90,
+        delay_max=240,
         max_images=5,
         limit=None,
         content_override=None,
         file_lock=None,
         keyword="",
+        explicit_groups=False,
+        shard=None,
+        max_posts_per_day=0,
+        allow_recycle=False,
         **kwargs,
     ):
         self.name = name
@@ -147,6 +160,54 @@ class FacebookGroupPoster:
         self.file_lock = file_lock or threading.Lock()
         self.keyword = (keyword or "").strip()
         self.filter_terms = build_filter_terms(self.keyword)
+        # explicit_groups: người dùng chỉ định rõ file nhóm -> không được tự đổi sang merged_groups.txt
+        self.explicit_groups = bool(explicit_groups)
+        # shard=(i, n): chỉ xử lý các nhóm ở vị trí i, i+n, ... để hai trình duyệt không đăng trùng nhóm
+        self.shard = shard
+        self.max_posts_per_day = int(max_posts_per_day or 0)
+        self.allow_recycle = bool(allow_recycle)
+        self.state_file = ROOT_DIR / "data" / "fb_state.json"
+
+    # ----- trạng thái bền: đếm bài theo ngày + đếm lỗi theo nhóm -----
+    def _load_state(self) -> dict:
+        try:
+            return json.loads(self.state_file.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+
+    def _save_state(self, state: dict) -> None:
+        self.state_file.parent.mkdir(parents=True, exist_ok=True)
+        self.state_file.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
+
+    def _posted_today(self) -> int:
+        with self.file_lock:
+            state = self._load_state()
+        return int(state.get("daily", {}).get(datetime.now().strftime("%Y-%m-%d"), {}).get(str(self.name), 0))
+
+    def _inc_posted_today(self) -> None:
+        today = datetime.now().strftime("%Y-%m-%d")
+        keep_from = (datetime.now() - timedelta(days=7)).strftime("%Y-%m-%d")
+        with self.file_lock:
+            state = self._load_state()
+            daily = {d: v for d, v in state.get("daily", {}).items() if d >= keep_from}
+            day = daily.setdefault(today, {})
+            day[str(self.name)] = int(day.get(str(self.name), 0)) + 1
+            state["daily"] = daily
+            self._save_state(state)
+
+    def _bump_fail(self, url: str) -> int:
+        with self.file_lock:
+            state = self._load_state()
+            fails = state.setdefault("fails", {})
+            fails[url] = int(fails.get(url, 0)) + 1
+            self._save_state(state)
+            return fails[url]
+
+    def _clear_fail(self, url: str) -> None:
+        with self.file_lock:
+            state = self._load_state()
+            if state.get("fails", {}).pop(url, None) is not None:
+                self._save_state(state)
 
     def _log(self, msg: str) -> None:
         line = f"[{self.name}] {msg}"
@@ -158,6 +219,8 @@ class FacebookGroupPoster:
                     f.write(line + "\n")
 
     def _resolve_groups_source(self) -> Path:
+        if self.explicit_groups:
+            return self.groups_file
         merged_path = ROOT_DIR / "merged_groups.txt"
         if merged_path.exists():
             lines = [ln.strip() for ln in merged_path.read_text(encoding="utf-8-sig").splitlines() if ln.strip()]
@@ -241,11 +304,11 @@ class FacebookGroupPoster:
     def _post_one(self, page, text: str, pics: list[Path], url: str) -> str:
         self._check_restricted(page)
         if not self._is_relevant_group(page, url):
-            raise RuntimeError(f"Bo qua nhom khong khop tu khoa '{self.keyword}'")
+            raise _SkipGroup(f"Bo qua nhom khong khop tu khoa '{self.keyword}'")
 
         body_txt = page.locator("body").inner_text(timeout=2500)
         if any(m in body_txt for m in self.CHO_MARKERS):
-            raise RuntimeError("Bo qua nhom Cho / Ban gi do")
+            raise _SkipGroup("Bo qua nhom Cho / Ban gi do")
 
         clicked = False
         for t in self.TRIGGERS:
@@ -261,7 +324,7 @@ class FacebookGroupPoster:
         self._check_restricted(page)
         body_after = page.locator("body").inner_text(timeout=2500)
         if any(m in body_after for m in self.CHO_MARKERS):
-            raise RuntimeError("Mo ra form Cho / Ban gi do")
+            raise _SkipGroup("Mo ra form Cho / Ban gi do")
 
         editor = page.locator('[role="dialog"] [contenteditable="true"]').last
         if editor.count() == 0:
@@ -335,7 +398,12 @@ class FacebookGroupPoster:
             )
             urls = [u for u in raw_urls if u not in done_set]
 
-            if not urls and done_set:
+            if not urls and done_set and not self.allow_recycle:
+                self._log(
+                    "Da het nhom moi. Tu dong xoay vong dang TAT (ALLOW_RECYCLE=0) "
+                    "de tranh dang lap lai vao cung nhom. Hay them nhom moi."
+                )
+            if not urls and done_set and self.allow_recycle:
                 with self.file_lock:
                     recycled = list(
                         dict.fromkeys(
@@ -346,6 +414,10 @@ class FacebookGroupPoster:
                     self.posted_file.write_text("", encoding="utf-8")
                 urls = recycled
                 self._log(f"Da het nhom moi -> Tu dong xoay vong {len(urls)} nhom tu da_dang.txt ve {source_file.name}")
+
+            if self.shard:
+                idx_s, n_s = self.shard
+                urls = urls[idx_s::n_s]
 
             if self.limit is not None:
                 urls = urls[: self.limit]
@@ -379,6 +451,12 @@ class FacebookGroupPoster:
 
                 try:
                     for idx, url in enumerate(urls, 1):
+                        if self.max_posts_per_day and self._posted_today() >= self.max_posts_per_day:
+                            self._log(
+                                f"Da dat tran {self.max_posts_per_day} bai/ngay (MAX_POSTS_PER_DAY). "
+                                "Dung de bao ve tai khoan, mai se tiep tuc."
+                            )
+                            break
                         self._log(f"[{idx}/{len(urls)}] {url}")
                         try:
                             page.goto(url, wait_until="domcontentloaded")
@@ -386,6 +464,8 @@ class FacebookGroupPoster:
                             status = self._post_one(page, text, pics, url)
                             self._mark_posted(url)
                             self._remove_group(url)
+                            self._clear_fail(url)
+                            self._inc_posted_today()
                             if status == "CHO_DUYET":
                                 self._log("Da gui bai (nhom cho kiem duyet) va luu xong.")
                             else:
@@ -400,10 +480,19 @@ class FacebookGroupPoster:
                         except _AccountRestricted as ar:
                             self._log(f"DUNG KHAN CAP DO HAN CHE: {ar}")
                             break
+                        except _SkipGroup as sg:
+                            self._log(f"Bo qua nhom va xoa khoi danh sach: {sg}")
+                            self._remove_group(url)
+                            time.sleep(5)
                         except Exception as e:
                             write_error_log(f"{self.name} - {url}", e)
-                            self._log(f"Bo qua nhom (xoa link, doi 5s): {repr(e)}")
-                            self._remove_group(url)
+                            fails = self._bump_fail(url)
+                            if fails >= MAX_FAILS_BEFORE_REMOVE:
+                                self._log(f"Loi lan {fails}/{MAX_FAILS_BEFORE_REMOVE}, xoa nhom khoi danh sach: {repr(e)}")
+                                self._remove_group(url)
+                                self._clear_fail(url)
+                            else:
+                                self._log(f"Loi tam thoi lan {fails}/{MAX_FAILS_BEFORE_REMOVE}, GIU nhom de thu lai: {repr(e)}")
                             time.sleep(5)
                 finally:
                     ctx.close()
@@ -419,14 +508,24 @@ def build_poster(
     limit: int | None = None,
     content_override: str | None = None,
     keyword: str = "",
+    groups_file: str | None = None,
+    shard: tuple[int, int] | None = None,
 ) -> FacebookGroupPoster:
     data_dir = root / "data"
     profiles_dir = root / "profiles"
     logs_dir = root / "logs"
 
-    delay_min = int(os.getenv("DELAY_MIN", "20"))
-    delay_max = int(os.getenv("DELAY_MAX", "45"))
+    delay_min = int(os.getenv("DELAY_MIN", "90"))
+    delay_max = int(os.getenv("DELAY_MAX", "240"))
     max_images = int(os.getenv("MAX_IMAGES", "5"))
+    max_posts_per_day = int(os.getenv("MAX_POSTS_PER_DAY", "15"))
+    allow_recycle = os.getenv("ALLOW_RECYCLE", "0").strip() == "1"
+    extra = dict(
+        explicit_groups=bool(groups_file),
+        shard=shard,
+        max_posts_per_day=max_posts_per_day,
+        allow_recycle=allow_recycle,
+    )
 
     if target == "chrome":
         return FacebookGroupPoster(
@@ -435,7 +534,7 @@ def build_poster(
                 "CHROME_PATH", r"C:\Program Files\Google\Chrome\Application\chrome.exe"
             ),
             profile_dir=str(profiles_dir / "chrome"),
-            groups_file=str(data_dir / "chrome" / "groups.txt"),
+            groups_file=groups_file or str(data_dir / "chrome" / "groups.txt"),
             content_file=str(data_dir / "chrome" / "noidung.txt"),
             pic_dir=str(data_dir / "chrome" / "pic"),
             posted_file=str(data_dir / "chrome" / "da_dang.txt"),
@@ -447,6 +546,7 @@ def build_poster(
             content_override=content_override,
             file_lock=shared_lock,
             keyword=keyword,
+            **extra,
         )
 
     if target == "coccoc":
@@ -456,7 +556,7 @@ def build_poster(
                 "COCCOC_PATH", r"C:\Program Files\CocCoc\Browser\Application\browser.exe"
             ),
             profile_dir=str(profiles_dir / "coccoc"),
-            groups_file=str(data_dir / "coccoc" / "groups.txt"),
+            groups_file=groups_file or str(data_dir / "coccoc" / "groups.txt"),
             content_file=str(data_dir / "coccoc" / "noidung.txt"),
             pic_dir=str(data_dir / "coccoc" / "pic"),
             posted_file=str(data_dir / "coccoc" / "da_dang.txt"),
@@ -468,6 +568,7 @@ def build_poster(
             content_override=content_override,
             file_lock=shared_lock,
             keyword=keyword,
+            **extra,
         )
 
     raise ValueError(f"Trình duyệt không hợp lệ: {target}")
@@ -499,12 +600,20 @@ def main() -> None:
         default="",
         help="Từ khóa lọc nhóm trước khi đăng (vd: ăn vặt, bđs; để trống nếu không ép lọc)",
     )
+    parser.add_argument(
+        "--groups-file",
+        type=str,
+        default=None,
+        help="File danh sách nhóm riêng (ưu tiên hơn merged_groups.txt và groups.txt)",
+    )
     args = parser.parse_args()
 
     load_dotenv(ROOT_DIR / ".env")
     shared_lock = threading.Lock()
 
     targets = ["chrome", "coccoc"] if args.browser == "both" else [args.browser]
+    # Chạy cả hai trình duyệt trên CÙNG một nguồn nhóm thì chia đôi (chẵn/lẻ) để không đăng trùng.
+    split = len(targets) > 1 and not args.groups_file
     posters = [
         build_poster(
             t,
@@ -513,8 +622,10 @@ def main() -> None:
             limit=args.limit,
             content_override=args.content,
             keyword=args.keyword,
+            groups_file=args.groups_file,
+            shard=(i, len(targets)) if split else None,
         )
-        for t in targets
+        for i, t in enumerate(targets)
     ]
 
     if len(posters) == 1:
