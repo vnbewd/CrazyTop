@@ -23,6 +23,17 @@ except ImportError:
     _api_drive_read = None
     _api_drive_trash = None
 
+try:
+    from modules.github_agent import (
+        github_list_files as _api_github_list_files,
+        github_read_file as _api_github_read_file,
+        github_recent_commits as _api_github_recent_commits,
+    )
+except ImportError:
+    _api_github_list_files = None
+    _api_github_read_file = None
+    _api_github_recent_commits = None
+
 BASE_DIR = (
     Path(_config.BASE_DIR).resolve()
     if _config is not None and getattr(_config, "BASE_DIR", None)
@@ -429,6 +440,62 @@ def drive_trash_tool(
         return _ok({"raw": raw})
 
 
+def github_list_files_tool(path: str = "", ref: str = "main", limit: int = 100) -> str:
+    """Liệt kê file và thư mục trên repository GitHub qua github_agent."""
+    if _api_github_list_files is None:
+        return _err("Chưa có module modules.github_agent.")
+    try:
+        lim = max(1, min(int(limit), 200))
+    except (ValueError, TypeError):
+        lim = 100
+    raw = _api_github_list_files(path=str(path or ""), ref=str(ref or "main"), limit=lim)
+    try:
+        parsed = json.loads(raw)
+        if parsed.get("ok"):
+            return _ok(parsed)
+        return _err(parsed.get("error") or "Lỗi liệt kê file GitHub.")
+    except json.JSONDecodeError:
+        return _ok({"raw": raw})
+
+
+def github_read_file_tool(path: str, ref: str = "main", max_chars: int = 12000) -> str:
+    """Đọc nội dung file trên repository GitHub qua github_agent."""
+    if not isinstance(path, str) or not path.strip():
+        return _err("Thiếu đường dẫn file (path) trên GitHub.")
+    if _api_github_read_file is None:
+        return _err("Chưa có module modules.github_agent.")
+    try:
+        cap = max(500, min(int(max_chars), 100000))
+    except (ValueError, TypeError):
+        cap = 12000
+    raw = _api_github_read_file(path=path.strip(), ref=str(ref or "main"), max_chars=cap)
+    try:
+        parsed = json.loads(raw)
+        if parsed.get("ok"):
+            return _ok(parsed)
+        return _err(parsed.get("error") or "Không đọc được file trên GitHub.")
+    except json.JSONDecodeError:
+        return _ok({"raw": raw})
+
+
+def github_recent_commits_tool(limit: int = 5, ref: str = "main") -> str:
+    """Xem danh sách commit gần nhất trên repository GitHub qua github_agent."""
+    if _api_github_recent_commits is None:
+        return _err("Chưa có module modules.github_agent.")
+    try:
+        lim = max(1, min(int(limit), 30))
+    except (ValueError, TypeError):
+        lim = 5
+    raw = _api_github_recent_commits(limit=lim, ref=str(ref or "main"))
+    try:
+        parsed = json.loads(raw)
+        if parsed.get("ok"):
+            return _ok(parsed)
+        return _err(parsed.get("error") or "Lỗi đọc lịch sử commit GitHub.")
+    except json.JSONDecodeError:
+        return _ok({"raw": raw})
+
+
 TOOLS: dict[str, Callable[..., str]] = {
     "list_dir": list_dir,
     "read_file": read_file,
@@ -438,6 +505,9 @@ TOOLS: dict[str, Callable[..., str]] = {
     "drive_search": drive_search_tool,
     "drive_read": drive_read_tool,
     "drive_trash": drive_trash_tool,
+    "github_list_files": github_list_files_tool,
+    "github_read_file": github_read_file_tool,
+    "github_recent_commits": github_recent_commits_tool,
 }
 
 TOOL_SCHEMAS: list[dict[str, Any]] = [
@@ -588,6 +658,75 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 },
             },
             "required": ["file_id"],
+        },
+    },
+    {
+        "name": "github_list_files",
+        "description": "Liệt kê file và thư mục trên repository GitHub của dự án.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Đường dẫn thư mục hoặc file trên repo GitHub (mặc định là gốc '').",
+                    "default": "",
+                },
+                "ref": {
+                    "type": "string",
+                    "description": "Tên nhánh hoặc commit/tag (mặc định 'main').",
+                    "default": "main",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Số mục tối đa trả về (1..200, mặc định 100).",
+                    "default": 100,
+                },
+            },
+            "required": [],
+        },
+    },
+    {
+        "name": "github_read_file",
+        "description": "Đọc nội dung một file từ repository GitHub (giữ nguyên thụt dòng gốc).",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Đường dẫn file trên repo GitHub, ví dụ: 'HANDOFF.md' hoặc 'modules/github_agent.py'.",
+                },
+                "ref": {
+                    "type": "string",
+                    "description": "Tên nhánh hoặc commit/tag (mặc định 'main').",
+                    "default": "main",
+                },
+                "max_chars": {
+                    "type": "integer",
+                    "description": "Số ký tự tối đa cần đọc (500..100000, mặc định 12000).",
+                    "default": 12000,
+                },
+            },
+            "required": ["path"],
+        },
+    },
+    {
+        "name": "github_recent_commits",
+        "description": "Xem danh sách các commit gần nhất trên repository GitHub.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "limit": {
+                    "type": "integer",
+                    "description": "Số commit gần nhất cần lấy (1..30, mặc định 5).",
+                    "default": 5,
+                },
+                "ref": {
+                    "type": "string",
+                    "description": "Tên nhánh hoặc commit/tag (mặc định 'main').",
+                    "default": "main",
+                },
+            },
+            "required": [],
         },
     },
 ]

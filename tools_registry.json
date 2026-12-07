@@ -60,18 +60,6 @@
       ]
     },
     {
-      "intent": "SYNC_SPLIT_50_50",
-      "name": "Đồng bộ và chia đôi nhóm 50/50",
-      "script": "modules/sync_and_split_groups.py",
-      "enabled": true,
-      "requires_confirmation": true,
-      "description": "Đồng bộ danh sách nhóm và chia tải 50/50 giữa Chrome và Cốc Cốc.",
-      "params": [
-        { "name": "--no-join-coccoc", "type": "flag", "default": false, "description": "Không tự tham gia nhóm mới trên Cốc Cốc" },
-        { "name": "--join-limit", "type": "int", "default": 20, "description": "Giới hạn số nhóm tham gia" }
-      ]
-    },
-    {
       "intent": "DOWNLOAD_VIDEO",
       "name": "Tải video / tách nhạc",
       "script": "modules/video_downloader.py",
