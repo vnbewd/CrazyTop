@@ -3,6 +3,7 @@ import os
 import re
 import sys
 import subprocess
+import time
 import traceback
 from datetime import datetime
 import requests
@@ -80,6 +81,28 @@ PYTHON_EXE = os.path.join(BASE_DIR, "venv", "Scripts", "python.exe")
 
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434/api/chat")
 OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen2.5:3b")  # 3b: phản hồi nhanh (xem HANDOFF)
+
+# ---------------------------------------------------------------- tối ưu tốc độ
+# Model nhỏ lo câu ngắn; model lớn (7b) chỉ gọi khi câu khó. Điền OLLAMA_MODEL_SMART nếu muốn.
+OLLAMA_MODEL_FAST = os.environ.get("OLLAMA_MODEL_FAST", OLLAMA_MODEL)
+OLLAMA_MODEL_SMART = os.environ.get("OLLAMA_MODEL_SMART", "").strip()
+# -1 = giữ model nằm sẵn trong RAM, không unload sau mỗi câu (đỡ 3-10s nạp lại).
+OLLAMA_KEEP_ALIVE = os.environ.get("OLLAMA_KEEP_ALIVE", "-1")
+# Ngữ cảnh càng nhỏ thì prefill càng nhanh. 4096 là đủ cho chat thường.
+OLLAMA_NUM_CTX = int(os.environ.get("OLLAMA_NUM_CTX", "4096") or 4096)
+OLLAMA_TIMEOUT_SEC = int(os.environ.get("OLLAMA_TIMEOUT_SEC", "300") or 300)
+# 1 = dùng function calling gốc của Ollama (ổn định hơn bắt model tự trả JSON).
+USE_NATIVE_TOOLS = os.environ.get("OLLAMA_NATIVE_TOOLS", "1").strip() != "0"
+# Mỗi lượt chat mang theo bao nhiêu tin cũ (cắt bớt cho nhẹ prompt).
+HISTORY_MAX_MESSAGES = int(os.environ.get("HISTORY_MAX_MESSAGES", "8") or 8)
+PERF_LOG = os.path.join(LOGS_DIR, "llm_perf.log")
+# Chỉ dò xem model có hỗ trợ tools hay không một lần.
+_native_supported = None
+
+# Cache ngữ cảnh tri thức cho câu hỏi lặp lại (giây)
+CONTEXT_CACHE_TTL_SEC = 180
+_CONTEXT_CACHE: dict = {}
+
 MAX_AGENT_STEPS = 5
 
 init_task_db()
@@ -91,6 +114,81 @@ def log_error(message: str):
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     with open(ERROR_LOG, "a", encoding="utf-8") as f:
         f.write(f"[{timestamp}] {message}\n")
+
+
+def log_perf(**fields) -> None:
+    """Ghi 1 dòng JSON mỗi lượt gọi model: TTFT, tổng thời gian, token/giây, model, route.
+
+    Xem logs/llm_perf.log để biết chậm ở đâu thay vì đoán.
+    """
+    record = {"ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+    record.update(fields)
+    try:
+        os.makedirs(LOGS_DIR, exist_ok=True)
+        with open(PERF_LOG, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+class _NativeToolsUnsupported(Exception):
+    """Model không hỗ trợ function calling -> quay về cách cũ (JSON)."""
+
+
+_TOOL_HINTS = (
+    "đọc file", "đọc tệp", "mở file", "mở tệp", "xem file", "xem tệp", "liệt kê",
+    "danh sách file", "ghi file", "ghi tệp", "lưu file", "tạo file", "sửa file",
+    "lưu ghi chú", "ghi chú", "ghi nhớ", "drive", "google drive", "tìm file", "xóa file",
+)
+_HARD_HINTS = (
+    "code", "script", "lỗi", "error", "traceback", "phân tích", "giải thích", "tại sao",
+    "vì sao", "kế hoạch", "so sánh", "chứng minh", "tính toán", "dịch", "tóm tắt",
+    "viết", "thiết kế", "kiến trúc",
+)
+
+
+def wants_tools(text: str) -> bool:
+    """Câu này có cần đụng tới file/Drive không? Không cần thì trả lời thẳng cho nhanh."""
+    t = (text or "").lower()
+    return any(k in t for k in _TOOL_HINTS)
+
+
+def pick_model(user_input: str, needs_tools: bool = False) -> tuple[str, str]:
+    """Chọn model theo độ khó: (tên_model, lý_do). Không có model lớn thì luôn dùng model nhỏ."""
+    text = (user_input or "").strip()
+    if OLLAMA_MODEL_SMART:
+        if needs_tools:
+            return OLLAMA_MODEL_SMART, "tool"
+        if len(text) > 400 or any(k in text.lower() for k in _HARD_HINTS):
+            return OLLAMA_MODEL_SMART, "hard"
+    return OLLAMA_MODEL_FAST, "fast"
+
+
+def trim_history(history: list) -> tuple[str, list]:
+    """Giữ N tin gần nhất. Phần bị cắt nén thành 1 câu tóm tắt (nhét vào system prompt).
+
+    Không thêm system message thứ hai vào giữa hội thoại: template của qwen chỉ nhận 1 system ở đầu.
+    """
+    if not history:
+        return "", []
+    keep = max(2, HISTORY_MAX_MESSAGES)
+    if len(history) <= keep:
+        return "", list(history)
+    topics = []
+    for item in history[:-keep]:
+        if item.get("role") == "user":
+            line = str(item.get("content", "")).strip().replace("\n", " ")
+            if line:
+                topics.append(line[:80])
+    summary = ("Tóm tắt các lượt trước: " + " | ".join(topics[-5:])) if topics else ""
+    return summary, list(history[-keep:])
+
+
+def build_messages(system_prompt: str, history: list, user_input: str) -> list:
+    """Ghép prompt gọn: 1 system + vài lượt gần nhất + câu hỏi mới."""
+    summary, kept = trim_history(history)
+    system = system_prompt if not summary else f"{system_prompt}\n\n{summary}"
+    return [{"role": "system", "content": system}] + kept + [{"role": "user", "content": user_input}]
 
 
 def extract_video_urls(text: str) -> list[str]:
@@ -403,11 +501,30 @@ def build_system_prompt(user_input: str) -> str:
         if coding_ctx:
             parts.append("Ghi chú kỹ thuật:\n" + coding_ctx)
 
-    sem_ctx = format_semantic_context(user_input, top_k=4, max_chars=2000)
+    # Tìm tri thức rất tốn thời gian (quét cả thư mục knowledge/), nên:
+    #  - câu quá ngắn (chào hỏi) thì bỏ qua
+    #  - nhớ kết quả 3 phút cho cùng một câu hỏi
+    sem_ctx = fts_ctx = ""
+    if len((user_input or "").strip()) >= 12:
+        cache_key = (user_input or "").strip().lower()[:300]
+        cached = _CONTEXT_CACHE.get(cache_key)
+        if cached and time.time() - cached[0] < CONTEXT_CACHE_TTL_SEC:
+            sem_ctx, fts_ctx = cached[1], cached[2]
+        else:
+            try:
+                sem_ctx = format_semantic_context(user_input, top_k=4, max_chars=2000)
+            except Exception as exc:
+                log_error(f"Semantic search error: {exc}")
+            try:
+                fts_ctx = format_long_term_memory(user_input, limit=4, max_total_chars=2400)
+            except Exception as exc:
+                log_error(f"FTS search error: {exc}")
+            if len(_CONTEXT_CACHE) > 200:
+                _CONTEXT_CACHE.clear()
+            _CONTEXT_CACHE[cache_key] = (time.time(), sem_ctx, fts_ctx)
+
     if sem_ctx:
         parts.append(sem_ctx)
-
-    fts_ctx = format_long_term_memory(user_input, limit=4, max_total_chars=2400)
     if fts_ctx:
         parts.append("[Tri thức dài hạn liên quan - SQLite FTS5]\n" + fts_ctx)
 
@@ -421,20 +538,83 @@ def build_system_prompt(user_input: str) -> str:
     return "\n\n".join(parts)
 
 
-def _call_ollama(messages: list, json_mode: bool = False) -> str:
+def _ollama_options() -> dict:
+    return {"temperature": 0.2, "num_ctx": OLLAMA_NUM_CTX}
+
+
+def _call_ollama(messages: list, json_mode: bool = False, model: str | None = None, extra: dict | None = None) -> str:
     payload = {
-        "model": OLLAMA_MODEL,
+        "model": model or OLLAMA_MODEL_FAST,
         "messages": messages,
         "stream": False,
-        "options": {"temperature": 0.2},
+        "keep_alive": OLLAMA_KEEP_ALIVE,
+        "options": _ollama_options(),
     }
     if json_mode:
         payload["format"] = "json"
+    if extra:
+        payload.update(extra)
 
-    resp = requests.post(OLLAMA_URL, json=payload, timeout=300)
+    resp = requests.post(OLLAMA_URL, json=payload, timeout=OLLAMA_TIMEOUT_SEC)
     resp.raise_for_status()
     data = resp.json()
     return data.get("message", {}).get("content", "").strip()
+
+
+def _stream_ollama(messages: list, model: str, on_delta) -> str:
+    """Gọi Ollama ở chế độ stream: chữ nào về thì đẩy ra ngay (giảm cảm giác chờ)."""
+    payload = {
+        "model": model,
+        "messages": messages,
+        "stream": True,
+        "keep_alive": OLLAMA_KEEP_ALIVE,
+        "options": _ollama_options(),
+    }
+    t0 = time.time()
+    first_at = None
+    parts: list[str] = []
+    eval_count = 0
+
+    resp = requests.post(OLLAMA_URL, json=payload, timeout=OLLAMA_TIMEOUT_SEC, stream=True)
+    resp.raise_for_status()
+
+    buffer = ""
+    for chunk in resp.iter_content(chunk_size=None):
+        if not chunk:
+            continue
+        buffer += chunk.decode("utf-8", "ignore")
+        while "\n" in buffer:
+            line, buffer = buffer.split("\n", 1)
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            piece = (obj.get("message") or {}).get("content") or ""
+            if piece:
+                if first_at is None:
+                    first_at = time.time()
+                parts.append(piece)
+                if on_delta is not None:
+                    try:
+                        on_delta(piece)
+                    except Exception:  # lỗi ở phía Telegram không được làm chết lượt chat
+                        pass
+            if obj.get("done"):
+                eval_count = int(obj.get("eval_count") or 0)
+
+    total = time.time() - t0
+    log_perf(
+        model=model,
+        route="stream",
+        ttft_ms=int((first_at - t0) * 1000) if first_at else -1,
+        total_ms=int(total * 1000),
+        tokens=eval_count,
+        tok_per_s=round(eval_count / total, 2) if total > 0 else 0,
+    )
+    return "".join(parts)
 
 
 def _parse_model_json(raw: str) -> dict:
@@ -445,7 +625,115 @@ def _parse_model_json(raw: str) -> dict:
         return {"action": "final", "answer": raw.strip() or "(Không có phản hồi từ Ollama)"}
 
 
-def chat_with_ollama(user_input: str, history: list, confirm_callback=None) -> str:
+def _execute_tool(tool_name: str, args: dict, confirm_callback=None) -> str:
+    """Chạy 1 tool. Model không được tự đưa hàm xác nhận — chỉ bot mới được gắn vào."""
+    args = dict(args or {})
+    args.pop("confirm_callback", None)
+    func = TOOLS.get(tool_name)
+    if not func:
+        return json.dumps(
+            {
+                "ok": False,
+                "data": None,
+                "error": f"Tool không tồn tại: {tool_name}",
+                "hint": f"Chỉ dùng các tool hợp lệ: {', '.join(TOOLS.keys())}.",
+            },
+            ensure_ascii=False,
+        )
+    if tool_name in {"write_file", "drive_trash"} and confirm_callback is not None:
+        args["confirm_callback"] = confirm_callback
+    try:
+        return func(**args)
+    except TypeError as exc:
+        return json.dumps(
+            {"ok": False, "data": None, "error": f"Sai tham số tool: {exc}", "hint": "Kiểm tra lại tên và kiểu tham số."},
+            ensure_ascii=False,
+        )
+
+
+def _chat_with_native_tools(system_prompt, history, user_input, model, confirm_callback):
+    """Vòng lặp agent dùng function calling gốc của Ollama (1 lượt/tool, không bắt model trả JSON)."""
+    global _native_supported
+    messages = build_messages(system_prompt, history, user_input)
+    t0 = time.time()
+
+    for step in range(1, MAX_AGENT_STEPS + 1):
+        payload = {
+            "model": model,
+            "messages": messages,
+            "stream": False,
+            "keep_alive": OLLAMA_KEEP_ALIVE,
+            "options": _ollama_options(),
+            "tools": TOOL_SCHEMAS,
+        }
+        resp = requests.post(OLLAMA_URL, json=payload, timeout=OLLAMA_TIMEOUT_SEC)
+        if resp.status_code == 400 and "tool" in (resp.text or "").lower():
+            _native_supported = False
+            raise _NativeToolsUnsupported((resp.text or "")[:200])
+        resp.raise_for_status()
+        message = (resp.json() or {}).get("message") or {}
+        tool_calls = message.get("tool_calls") or []
+        content = (message.get("content") or "").strip()
+
+        if not tool_calls:
+            log_perf(model=model, route="native_tools", steps=step, total_ms=int((time.time() - t0) * 1000))
+            return content or "(Không có phản hồi từ Ollama)"
+
+        messages.append({"role": "assistant", "content": content, "tool_calls": tool_calls})
+        for call in tool_calls:
+            fn = (call or {}).get("function") or {}
+            raw_args = fn.get("arguments")
+            if isinstance(raw_args, str):
+                try:
+                    raw_args = json.loads(raw_args)
+                except ValueError:
+                    raw_args = {}
+            output = _execute_tool(fn.get("name", ""), raw_args if isinstance(raw_args, dict) else {}, confirm_callback)
+            messages.append({"role": "tool", "content": output, "tool_name": fn.get("name", "")})
+
+    log_perf(model=model, route="native_tools", steps=MAX_AGENT_STEPS, limit_hit=True)
+    return "Đã đạt giới hạn số bước xử lý mà chưa hoàn tất. Hãy thu hẹp yêu cầu cụ thể hơn."
+
+
+def _chat_with_json_loop(system_prompt, history, user_input, model, confirm_callback):
+    """Cách cũ: bắt model trả JSON từng bước. Dùng khi model không hỗ trợ function calling."""
+    messages = build_messages(system_prompt, history, user_input)
+    allowed_names = ", ".join(TOOLS.keys())
+    for step in range(1, MAX_AGENT_STEPS + 1):
+        raw_reply = _call_ollama(messages, json_mode=True, model=model)
+        decision = _parse_model_json(raw_reply)
+        action = decision.get("action")
+
+        if action == "final":
+            return str(decision.get("answer", "")).strip() or "(Không có phản hồi từ Ollama)"
+
+        if action == "tool":
+            tool_name = decision.get("tool", "")
+            args = decision.get("args") or {}
+            if not isinstance(args, dict):
+                args = {}
+            tool_output = _execute_tool(tool_name, args, confirm_callback)
+            messages.append({"role": "assistant", "content": raw_reply})
+            messages.append(
+                {
+                    "role": "user",
+                    "content": f"[Bước {step}/{MAX_AGENT_STEPS}] Kết quả tool '{tool_name}': {tool_output}",
+                }
+            )
+            continue
+
+        if "answer" in decision:
+            return str(decision["answer"]).strip()
+        return json.dumps(decision, ensure_ascii=False)
+
+    return "Đã đạt giới hạn số bước xử lý mà chưa hoàn tất. Hãy thu hẹp yêu cầu cụ thể hơn."
+
+
+def chat_with_ollama(user_input: str, history: list, confirm_callback=None, on_delta=None) -> str:
+    """Điểm vào chat duy nhất.
+
+    on_delta: nếu có (bot Telegram) thì trả lời dạng stream, đẩy từng đoạn chữ ra ngay.
+    """
     urls = extract_video_urls(user_input)
     if len(urls) > 1:
         res = handle_video_batch(urls, audio_only=wants_audio_only(user_input))
@@ -455,63 +743,29 @@ def chat_with_ollama(user_input: str, history: list, confirm_callback=None) -> s
         return res["message"]
 
     system_prompt = build_system_prompt(user_input)
-    use_agent = bool(TOOLS)
-    messages = [{"role": "system", "content": system_prompt}] + history[-6:] + [
-        {"role": "user", "content": user_input}
-    ]
+    needs_tools = bool(TOOLS) and wants_tools(user_input)
+    model, route = pick_model(user_input, needs_tools=needs_tools)
+    messages = build_messages(system_prompt, history, user_input)
 
     try:
-        if not use_agent:
-            return _call_ollama(messages, json_mode=False) or "(Không có phản hồi từ Ollama)"
+        if needs_tools:
+            if USE_NATIVE_TOOLS and _native_supported is not False:
+                try:
+                    return _chat_with_native_tools(system_prompt, history, user_input, model, confirm_callback)
+                except _NativeToolsUnsupported as exc:
+                    log_perf(model=model, route="native_unsupported", note=str(exc)[:120])
+            return _chat_with_json_loop(system_prompt, history, user_input, model, confirm_callback)
 
-        allowed_names = ", ".join(TOOLS.keys())
-        for step in range(1, MAX_AGENT_STEPS + 1):
-            raw_reply = _call_ollama(messages, json_mode=True)
-            decision = _parse_model_json(raw_reply)
-            action = decision.get("action")
+        if on_delta is not None:
+            reply = _stream_ollama(messages, model, on_delta)
+            if reply.strip():
+                return reply
+            log_perf(model=model, route="stream_empty")
+            return _call_ollama(messages, model=model) or "(Không có phản hồi từ Ollama)"
 
-            if action == "final":
-                return str(decision.get("answer", "")).strip() or "(Không có phản hồi từ Ollama)"
-
-            if action == "tool":
-                tool_name = decision.get("tool", "")
-                args = decision.get("args") or {}
-                if not isinstance(args, dict):
-                    args = {}
-
-                func = TOOLS.get(tool_name)
-                if not func:
-                    tool_output = json.dumps({
-                        "ok": False,
-                        "data": None,
-                        "error": f"Tool không tồn tại: {tool_name}",
-                        "hint": f"Chỉ dùng các tool hợp lệ: {allowed_names}.",
-                    }, ensure_ascii=False)
-                else:
-                    try:
-                        if tool_name in {"write_file", "drive_trash"} and confirm_callback is not None:
-                            args["confirm_callback"] = confirm_callback
-                        tool_output = func(**args)
-                    except TypeError as exc:
-                        tool_output = json.dumps({
-                            "ok": False,
-                            "data": None,
-                            "error": f"Sai tham số tool: {exc}",
-                            "hint": "Kiểm tra lại tên và kiểu tham số của công cụ.",
-                        }, ensure_ascii=False)
-
-                messages.append({"role": "assistant", "content": raw_reply})
-                messages.append({
-                    "role": "user",
-                    "content": f"[Bước {step}/{MAX_AGENT_STEPS}] Kết quả tool '{tool_name}': {tool_output}",
-                })
-                continue
-
-            if "answer" in decision:
-                return str(decision["answer"]).strip()
-            return json.dumps(decision, ensure_ascii=False)
-
-        return "Đã đạt giới hạn số bước xử lý mà chưa hoàn tất. Hãy thu hẹp yêu cầu cụ thể hơn."
+        reply = _call_ollama(messages, model=model)
+        log_perf(model=model, route=route, chars=len(reply))
+        return reply or "(Không có phản hồi từ Ollama)"
     except requests.exceptions.ConnectionError:
         return (
             f"Không kết nối được tới Ollama ({OLLAMA_URL}). "
@@ -519,7 +773,20 @@ def chat_with_ollama(user_input: str, history: list, confirm_callback=None) -> s
         )
     except Exception as exc:
         log_error(f"Ollama error: {exc}\n{traceback.format_exc()}")
-        return f"Lỗi khi gọi Ollama ({OLLAMA_MODEL}): {exc}. Chi tiết đã ghi vào logs/error.log."
+        # Model lớn lỗi (hết RAM, quá tải) thì hạ xuống model nhỏ để vẫn trả lời được
+        if model != OLLAMA_MODEL_FAST:
+            try:
+                log_perf(model=model, route="fallback_fast", note=str(exc)[:120])
+                if needs_tools:
+                    return _chat_with_json_loop(system_prompt, history, user_input, OLLAMA_MODEL_FAST, confirm_callback)
+                fallback_reply = _stream_ollama(messages, OLLAMA_MODEL_FAST, on_delta) if on_delta else _call_ollama(
+                    messages, model=OLLAMA_MODEL_FAST
+                )
+                if fallback_reply.strip():
+                    return fallback_reply
+            except Exception:
+                pass
+        return f"Lỗi khi gọi Ollama ({model}): {exc}. Chi tiết đã ghi vào logs/error.log."
 
 
 def run_module(script_rel_path: str, extra_args=None):

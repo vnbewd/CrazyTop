@@ -290,6 +290,38 @@ class Telegram:
         except TelegramError:
             pass
 
+    def send_returning_id(self, chat_id: int, text: str) -> int | None:
+        """Gửi 1 tin và trả về message_id (để sau đó sửa dần nội dung khi model đang trả lời)."""
+        result = self.call(
+            "sendMessage",
+            chat_id=chat_id,
+            text=(text or "(trống)")[:4000],
+            disable_web_page_preview=True,
+        )
+        return (result or {}).get("message_id")
+
+    def edit(self, chat_id: int, message_id: int | None, text: str) -> bool:
+        """Sửa nội dung tin đã gửi. Trả về False nếu không sửa được (để nơi gọi gửi tin mới)."""
+        if not message_id:
+            return False
+        body = (text or "(trống)")
+        if len(body) > 4000:
+            body = body[:4000]
+        try:
+            self.call(
+                "editMessageText",
+                chat_id=chat_id,
+                message_id=message_id,
+                text=body,
+                disable_web_page_preview=True,
+            )
+            return True
+        except TelegramError as exc:
+            # Telegram báo "message is not modified" khi nội dung chưa đổi — không phải lỗi thật
+            if "not modified" in str(exc).lower():
+                return True
+            return False
+
 
 MAIN_MENU = [
     [("Chạy Chrome", "m:chrome"), ("Chạy Cốc Cốc", "m:coccoc"), ("Chạy Ca 2", "m:ca2")],
@@ -957,17 +989,54 @@ class CrazyTopBot:
 
     # ----------------------------------------------------------- trò chuyện với Ollama
     def _chat_worker(self, chat_id: int, text: str) -> None:
+        """Trả lời chat: gửi tin đệm ngay, rồi sửa dần nội dung khi model nhả chữ (stream)."""
         history = self.histories.setdefault(chat_id, [])
         cb = self._make_confirm_callback(chat_id)
+
+        # Tin đệm gửi trong ~200ms -> người dùng không bao giờ phải nhìn màn hình trống
+        msg_id = None
+        try:
+            msg_id = self.tg.send_returning_id(chat_id, "⏳ Đang xử lý...")
+        except TelegramError as exc:
+            log.warning("Không gửi được tin đệm: %s", exc)
+
+        buffer = {"text": "", "last_edit": 0.0}
+
+        def on_delta(piece: str) -> None:
+            buffer["text"] += piece
+            now = time.time()
+            # Sửa tin mỗi ~1s: sửa quá dày sẽ bị Telegram giới hạn tốc độ (429) và còn chậm hơn
+            if msg_id and now - buffer["last_edit"] >= 1.0:
+                buffer["last_edit"] = now
+                shown = buffer["text"]
+                if len(shown) > 3800:
+                    shown = "..." + shown[-3790:]
+                self.tg.edit(chat_id, msg_id, shown + " ▌")
+
         with self.llm_lock:
             try:
-                reply = brain.chat_with_ollama(text, history, confirm_callback=cb)
+                reply = brain.chat_with_ollama(text, history, confirm_callback=cb, on_delta=on_delta)
             except Exception as exc:
                 log.exception("Lỗi trò chuyện với Ollama")
                 reply = f"Lỗi khi xử lý: {config.redact(str(exc))}"
             history.append({"role": "user", "content": text})
             history.append({"role": "assistant", "content": reply})
             del history[:-20]
+
+        reply = (reply or "").strip() or "(Không có phản hồi)"
+
+        if msg_id:
+            if len(reply) <= 3900:
+                if self.tg.edit(chat_id, msg_id, reply):
+                    return
+            else:
+                self.tg.edit(chat_id, msg_id, reply[:3900])
+                try:
+                    self.tg.send(chat_id, reply[3900:])
+                except TelegramError as exc:
+                    log.warning("Không gửi được phần cuối câu trả lời: %s", exc)
+                return
+
         try:
             self.tg.send(chat_id, reply)
         except TelegramError as exc:
