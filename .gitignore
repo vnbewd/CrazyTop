@@ -1,40 +1,5 @@
-# Bí mật & cấu hình cục bộ
-.env
-*.env
-!.env.example
-
-# Môi trường & cache
-venv/
-.venv/
+﻿profiles/
 __pycache__/
 *.pyc
-.pytest_cache/
-
-# Dữ liệu chạy / riêng tư
-profiles/
-logs/
-downloads/
-pic/
-data/
-knowledge/
-memory_notes.json
-*.bak
-
-# Danh sách nhóm & kết quả
-joined_*.txt
-unjoined_*.txt
-clean_*.txt
-groups_*.txt
-merged_groups.txt
-
-# Sao lưu
-backup*/
-old_backup/
-token_drive.json
-*.token
-credentials.json
-client_secret*.json
-data/chrome/da_dang.txt
-data/chrome/groups.txt
-data/coccoc/groups.txt
-tools/rclone/
+*.tmp
+*.zip

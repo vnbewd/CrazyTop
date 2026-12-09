@@ -1,0 +1,1 @@
+D:\rclone.exe sync "D:\JARVIS_AI" gdrive:JARVIS_AI --exclude "profiles/**" --progress

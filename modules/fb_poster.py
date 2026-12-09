@@ -1,635 +1,610 @@
 import argparse
-import json
+import ctypes
+import glob
 import os
 import random
-import sys
-import threading
 import time
-import traceback
-import unicodedata
-from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
-from pathlib import Path
-from dotenv import load_dotenv
 from playwright.sync_api import sync_playwright
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
-if str(ROOT_DIR) not in sys.path:  # để chạy được cả bằng `python modules/fb_poster.py`
-    sys.path.insert(0, str(ROOT_DIR))
-from modules.common import expand_keyword  # noqa: E402
+BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+DATA_DIR = os.path.join(BASE_DIR, "data")
+PIC_DIR = os.path.join(BASE_DIR, "pic")
 
-try:
-    from modules.post_verifier import record_post_verification
-except Exception:  # thiếu module hoặc SQLite lỗi thì bỏ qua thống kê, không làm hỏng việc đăng
-
-    def record_post_verification(group_url: str, status: str, detail: str = "") -> None:
-        return None
+# Cau hinh an toàn tai khoan (co the doi truc tiep o day hoac truyen qua tham so CLI)
+DEFAULT_MIN_DELAY = 35        # Giay nghi toi thieu giua 2 bai
+DEFAULT_MAX_DELAY = 75        # Giay nghi toi da giua 2 bai
+DEFAULT_BATCH_SIZE = 10       # So bai dang truoc khi nghi dai
+DEFAULT_BATCH_REST = 900      # Giay nghi dai (900s = 15 phut)
 
 
-def _safe_record(url: str, status: str, detail: str = "") -> None:
-    try:
-        record_post_verification(url, status, detail)
-    except Exception:
-        pass
-LOGS_DIR = ROOT_DIR / "logs"
-ERROR_LOG = LOGS_DIR / "error.log"
-
-def write_error_log(context: str, exc: Exception) -> None:
-    LOGS_DIR.mkdir(parents=True, exist_ok=True)
-    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    with ERROR_LOG.open("a", encoding="utf-8") as f:
-        f.write(f"[{ts}] [{context}] {exc}\n{traceback.format_exc()}\n")
+def log(msg):
+    print(msg, flush=True)
 
 
-def strip_accents(text: str) -> str:
-    nfkd = unicodedata.normalize("NFKD", text or "")
-    no_marks = "".join(ch for ch in nfkd if not unicodedata.combining(ch))
-    return no_marks.replace("đ", "d").replace("Đ", "D").lower()
-
-
-def build_filter_terms(keyword: str) -> list[str]:
-    """Từ khóa người dùng + bản bỏ dấu + các từ mở rộng trong keywords.json (nếu là từ khóa gốc)."""
-    kw = (keyword or "").strip().lower()
-    if not kw:
-        return []
-    terms = [kw]
-    kw_no_acc = strip_accents(kw)
-    if kw_no_acc and kw_no_acc not in terms:
-        terms.append(kw_no_acc)
-    for extra in expand_keyword(kw):
-        if extra not in terms:
-            terms.append(extra)
-    return terms
-
-
-class _AccountRestricted(Exception):
-    pass
-
-
-class _SkipGroup(Exception):
-    """Nhóm không phù hợp (chắc chắn, lâu dài): được phép xóa khỏi danh sách."""
-
-
-MAX_FAILS_BEFORE_REMOVE = 3
-
-
-class FacebookGroupPoster:
-    CHO_MARKERS = ["Bán gì đó", "Xe cần bán", "Loại xe", "Nhập giá"]
-    PENDING_REVIEW_MARKERS = [
-        "bài viết của bạn đang chờ phê duyệt",
-        "đang chờ quản trị viên phê duyệt",
-        "bài viết đang chờ kiểm duyệt",
-        "pending approval",
-        "awaiting admin approval",
-        "your post is pending",
-    ]
-    RESTRICT_MARKERS = [
-        "bạn tạm thời bị hạn chế",
-        "tạm thời không thể sử dụng tính năng này",
-        "temporarily restricted",
-        "you're temporarily blocked",
-        "action blocked",
-    ]
-    TRIGGERS = [
-        "Write something...",
-        "Bạn viết gì đi...",
-        "Create a public post",
-        "Tạo bài viết công khai",
-    ]
-
-    def __init__(
-        self,
-        name="BROWSER",
-        browser_exe=None,
-        profile_dir=None,
-        groups_file=None,
-        content_file=None,
-        pic_dir=None,
-        posted_file=None,
-        log_file=None,
-        delay_min=90,
-        delay_max=240,
-        max_images=5,
-        limit=None,
-        content_override=None,
-        file_lock=None,
-        keyword="",
-        explicit_groups=False,
-        shard=None,
-        max_posts_per_day=0,
-        allow_recycle=False,
-        **kwargs,
-    ):
-        self.name = name
-        self.browser_exe = browser_exe
-        self.profile_dir = Path(profile_dir) if profile_dir else (ROOT_DIR / "profiles" / "chrome")
-        self.groups_file = Path(groups_file) if groups_file else (ROOT_DIR / "data" / "chrome" / "groups.txt")
-        self.content_file = Path(content_file) if content_file else (ROOT_DIR / "data" / "noidung.txt")
-        self.pic_dir = Path(pic_dir) if pic_dir else (ROOT_DIR / "data" / "pic")
-        self.posted_file = Path(posted_file) if posted_file else (ROOT_DIR / "data" / "chrome" / "da_dang.txt")
-        self.log_file = Path(log_file) if log_file else (LOGS_DIR / f"{str(name).lower()}.log")
-        self.delay_min = int(delay_min)
-        self.delay_max = int(delay_max)
-        self.max_images = int(max_images)
-        self.limit = int(limit) if limit is not None and int(limit) > 0 else None
-        self.content_override = content_override
-        self.file_lock = file_lock or threading.Lock()
-        self.keyword = (keyword or "").strip()
-        self.filter_terms = build_filter_terms(self.keyword)
-        # explicit_groups: người dùng chỉ định rõ file nhóm -> không được tự đổi sang merged_groups.txt
-        self.explicit_groups = bool(explicit_groups)
-        # shard=(i, n): chỉ xử lý các nhóm ở vị trí i, i+n, ... để hai trình duyệt không đăng trùng nhóm
-        self.shard = shard
-        self.max_posts_per_day = int(max_posts_per_day or 0)
-        self.allow_recycle = bool(allow_recycle)
-        self.state_file = ROOT_DIR / "data" / "fb_state.json"
-
-    # ----- trạng thái bền: đếm bài theo ngày + đếm lỗi theo nhóm -----
-    def _load_state(self) -> dict:
-        try:
-            return json.loads(self.state_file.read_text(encoding="utf-8"))
-        except Exception:
-            return {}
-
-    def _save_state(self, state: dict) -> None:
-        self.state_file.parent.mkdir(parents=True, exist_ok=True)
-        self.state_file.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
-
-    def _posted_today(self) -> int:
-        with self.file_lock:
-            state = self._load_state()
-        return int(state.get("daily", {}).get(datetime.now().strftime("%Y-%m-%d"), {}).get(str(self.name), 0))
-
-    def _inc_posted_today(self) -> None:
-        today = datetime.now().strftime("%Y-%m-%d")
-        keep_from = (datetime.now() - timedelta(days=7)).strftime("%Y-%m-%d")
-        with self.file_lock:
-            state = self._load_state()
-            daily = {d: v for d, v in state.get("daily", {}).items() if d >= keep_from}
-            day = daily.setdefault(today, {})
-            day[str(self.name)] = int(day.get(str(self.name), 0)) + 1
-            state["daily"] = daily
-            self._save_state(state)
-
-    def _bump_fail(self, url: str) -> int:
-        with self.file_lock:
-            state = self._load_state()
-            fails = state.setdefault("fails", {})
-            fails[url] = int(fails.get(url, 0)) + 1
-            self._save_state(state)
-            return fails[url]
-
-    def _clear_fail(self, url: str) -> None:
-        with self.file_lock:
-            state = self._load_state()
-            if state.get("fails", {}).pop(url, None) is not None:
-                self._save_state(state)
-
-    def _log(self, msg: str) -> None:
-        line = f"[{self.name}] {msg}"
-        print(line, flush=True)
-        if self.log_file:
-            self.log_file.parent.mkdir(parents=True, exist_ok=True)
-            with self.file_lock:
-                with self.log_file.open("a", encoding="utf-8") as f:
-                    f.write(line + "\n")
-
-    def _resolve_groups_source(self) -> Path:
-        if self.explicit_groups:
-            return self.groups_file
-        merged_path = ROOT_DIR / "merged_groups.txt"
-        if merged_path.exists():
-            lines = [ln.strip() for ln in merged_path.read_text(encoding="utf-8-sig").splitlines() if ln.strip()]
-            if lines:
-                return merged_path
-        return self.groups_file
-
-    def _remove_group(self, url: str) -> None:
-        source_file = self._resolve_groups_source()
-        if not source_file.exists():
-            return
-        with self.file_lock:
-            lines = [ln.strip() for ln in source_file.read_text(encoding="utf-8-sig").splitlines() if ln.strip()]
-            remain = [ln for ln in lines if ln != url.strip()]
-            source_file.write_text(("\n".join(remain) + "\n") if remain else "", encoding="utf-8")
-
-    def _mark_posted(self, url: str) -> None:
-        self.posted_file.parent.mkdir(parents=True, exist_ok=True)
-        with self.file_lock:
-            existing = (
-                set(ln.strip() for ln in self.posted_file.read_text(encoding="utf-8-sig").splitlines() if ln.strip())
-                if self.posted_file.exists()
-                else set()
-            )
-            if url.strip() not in existing:
-                with self.posted_file.open("a", encoding="utf-8") as f:
-                    f.write(url.strip() + "\n")
-
-    def _check_restricted(self, page) -> None:
-        txt = page.locator("body").inner_text(timeout=2500).lower()
-        for m in self.RESTRICT_MARKERS:
-            if m.lower() in txt:
-                raise _AccountRestricted(f"Thong bao han che: {m}")
-
-    def _is_relevant_group(self, page, url: str) -> bool:
-        if not self.filter_terms:
-            return True
-        raw_u = url.lower()
-        norm_u = strip_accents(raw_u)
-        if any(t in raw_u or strip_accents(t) in norm_u for t in self.filter_terms):
-            return True
-        try:
-            header_txt = page.locator("h1, [role='main']").first.inner_text(timeout=2500)[:1200].lower()
-        except Exception:
-            header_txt = ""
-        norm_h = strip_accents(header_txt)
-        return any(t in header_txt or strip_accents(t) in norm_h for t in self.filter_terms)
-
-    def _find_post_button(self, page):
-        dialog = page.locator('[role="dialog"]').last
-        scope = dialog if dialog.count() > 0 else page.locator("body")
-
-        candidates = [
-            scope.locator('[aria-label="Đăng"][aria-disabled="false"]'),
-            scope.locator('[aria-label="Post"][aria-disabled="false"]'),
-            scope.locator('[aria-label="Đăng"]'),
-            scope.locator('[aria-label="Post"]'),
-            scope.locator('div[role="button"]:has-text("Đăng")'),
-            scope.locator('div[role="button"]:has-text("Post")'),
+def get_work_area():
+    class RECT(ctypes.Structure):
+        _fields_ = [
+            ("left", ctypes.c_long),
+            ("top", ctypes.c_long),
+            ("right", ctypes.c_long),
+            ("bottom", ctypes.c_long),
         ]
 
-        for loc in candidates:
-            cnt = loc.count()
-            for i in range(cnt - 1, -1, -1):
-                btn = loc.nth(i)
-                try:
-                    if not btn.is_visible():
-                        continue
-                    aria_disabled = (btn.get_attribute("aria-disabled") or "").lower()
-                    disabled_attr = btn.get_attribute("disabled")
-                    if aria_disabled == "true" or disabled_attr is not None:
-                        continue
-                    label_text = ((btn.get_attribute("aria-label") or "") + " " + (btn.inner_text(timeout=1000) or "")).strip().lower()
-                    if any(bad in label_text for bad in ["đăng nhập", "log in", "đăng ký", "sign up", "đăng xuất", "log out"]):
-                        continue
-                    return btn
-                except Exception:
-                    continue
-        return None
-
-    def _post_one(self, page, text: str, pics: list[Path], url: str) -> str:
-        self._check_restricted(page)
-        if not self._is_relevant_group(page, url):
-            raise _SkipGroup(f"Bo qua nhom khong khop tu khoa '{self.keyword}'")
-
-        body_txt = page.locator("body").inner_text(timeout=2500)
-        if any(m in body_txt for m in self.CHO_MARKERS):
-            raise _SkipGroup("Bo qua nhom Cho / Ban gi do")
-
-        clicked = False
-        for t in self.TRIGGERS:
-            loc = page.get_by_text(t, exact=False).first
-            if loc.count() > 0 and loc.is_visible():
-                loc.click(force=True)
-                clicked = True
-                break
-        if not clicked:
-            page.locator('[role="dialog"] [contenteditable="true"], [contenteditable="true"]').first.click(force=True)
-
-        time.sleep(2.5)
-        self._check_restricted(page)
-        body_after = page.locator("body").inner_text(timeout=2500)
-        if any(m in body_after for m in self.CHO_MARKERS):
-            raise _SkipGroup("Mo ra form Cho / Ban gi do")
-
-        editor = page.locator('[role="dialog"] [contenteditable="true"]').last
-        if editor.count() == 0:
-            raise RuntimeError("Khong tim thay o nhap trong [role=dialog]")
-
-        if text:
-            editor.click()
-            page.keyboard.insert_text(text)
-            time.sleep(1.5)
-
-        if pics:
-            file_inputs = page.locator('[role="dialog"] input[type="file"]')
-            if file_inputs.count() > 0:
-                file_inputs.first.set_input_files([str(p) for p in pics[: self.max_images]])
-                time.sleep(3)
-
-        post_btn = None
-        for _ in range(4):
-            post_btn = self._find_post_button(page)
-            if post_btn is not None:
-                break
-            time.sleep(1.0)
-
-        if post_btn is None:
-            raise RuntimeError("Khong tim thay nut Dang kha dung (co the nhom cho kiem duyet hoac nut dang bi khoa)")
-
-        try:
-            post_btn.scroll_into_view_if_needed(timeout=3000)
-        except Exception:
-            pass
-        post_btn.click(force=True)
-        time.sleep(3.5)
-        self._check_restricted(page)
-
-        post_body = page.locator("body").inner_text(timeout=2500).lower()
-        if any(m in post_body for m in self.PENDING_REVIEW_MARKERS):
-            return "CHO_DUYET"
-        return "DANG_THANH_CONG"
-
-    def run(self) -> None:
-        try:
-            if self.content_override is not None and str(self.content_override).strip():
-                text = str(self.content_override).strip()
-            elif self.content_file.exists():
-                text = self.content_file.read_text(encoding="utf-8-sig").strip()
-            else:
-                text = ""
-
-            pics = (
-                sorted(
-                    [
-                        p
-                        for p in self.pic_dir.iterdir()
-                        if p.is_file() and p.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}
-                    ]
-                )
-                if self.pic_dir.exists()
-                else []
-            )
-
-            source_file = self._resolve_groups_source()
-            done_set = (
-                set(ln.strip() for ln in self.posted_file.read_text(encoding="utf-8-sig").splitlines() if ln.strip())
-                if self.posted_file.exists()
-                else set()
-            )
-            raw_urls = (
-                [ln.strip() for ln in source_file.read_text(encoding="utf-8-sig").splitlines() if ln.strip()]
-                if source_file.exists()
-                else []
-            )
-            urls = [u for u in raw_urls if u not in done_set]
-
-            if not urls and done_set and not self.allow_recycle:
-                self._log(
-                    "Da het nhom moi. Tu dong xoay vong dang TAT (ALLOW_RECYCLE=0) "
-                    "de tranh dang lap lai vao cung nhom. Hay them nhom moi."
-                )
-            if not urls and done_set and self.allow_recycle:
-                with self.file_lock:
-                    recycled = list(
-                        dict.fromkeys(
-                            [ln.strip() for ln in self.posted_file.read_text(encoding="utf-8-sig").splitlines() if ln.strip()]
-                        )
-                    )
-                    source_file.write_text(("\n".join(recycled) + "\n") if recycled else "", encoding="utf-8")
-                    self.posted_file.write_text("", encoding="utf-8")
-                urls = recycled
-                self._log(f"Da het nhom moi -> Tu dong xoay vong {len(urls)} nhom tu da_dang.txt ve {source_file.name}")
-
-            if self.shard:
-                idx_s, n_s = self.shard
-                urls = urls[idx_s::n_s]
-
-            if self.limit is not None:
-                urls = urls[: self.limit]
-
-            self._log(
-                f"ROOT_DIR={ROOT_DIR} | Nguon nhom={source_file} | "
-                f"So nhom can chay={len(urls)} | Anh={len(pics)} | Profile={self.profile_dir}"
-            )
-            if not urls:
-                return
-
-            pos_arg = "--window-position=960,0" if "COCCOC" in str(self.name).upper() else "--window-position=0,0"
-            size_arg = "--window-size=960,1040"
-            self.profile_dir.mkdir(parents=True, exist_ok=True)
-
-            with sync_playwright() as p:
-                launch_kwargs = {
-                    "user_data_dir": str(self.profile_dir),
-                    "headless": False,
-                    "no_viewport": True,
-                    "args": [pos_arg, size_arg, "--no-sandbox", "--disable-blink-features=AutomationControlled"],
-                }
-                if self.browser_exe and Path(self.browser_exe).exists():
-                    launch_kwargs["executable_path"] = str(self.browser_exe)
-                elif "CHROME" in str(self.name).upper():
-                    launch_kwargs["channel"] = "chrome"
-
-                ctx = p.chromium.launch_persistent_context(**launch_kwargs)
-                page = ctx.pages[0] if ctx.pages else ctx.new_page()
-                page.set_default_timeout(45000)
-
-                try:
-                    for idx, url in enumerate(urls, 1):
-                        if self.max_posts_per_day and self._posted_today() >= self.max_posts_per_day:
-                            self._log(
-                                f"Da dat tran {self.max_posts_per_day} bai/ngay (MAX_POSTS_PER_DAY). "
-                                "Dung de bao ve tai khoan, mai se tiep tuc."
-                            )
-                            break
-                        self._log(f"[{idx}/{len(urls)}] {url}")
-                        try:
-                            page.goto(url, wait_until="domcontentloaded")
-                            time.sleep(4)
-                            status = self._post_one(page, text, pics, url)
-                            self._mark_posted(url)
-                            self._remove_group(url)
-                            self._clear_fail(url)
-                            self._inc_posted_today()
-                            _safe_record(url, "pending" if status == "CHO_DUYET" else "success", status)
-                            if status == "CHO_DUYET":
-                                self._log("Da gui bai (nhom cho kiem duyet) va luu xong.")
-                            else:
-                                self._log("Da dang va luu xong.")
-                            if idx < len(urls):
-                                wait_s = random.randint(
-                                    min(self.delay_min, self.delay_max),
-                                    max(self.delay_min, self.delay_max),
-                                )
-                                self._log(f"Nghi {wait_s}s...")
-                                time.sleep(wait_s)
-                        except _AccountRestricted as ar:
-                            self._log(f"DUNG KHAN CAP DO HAN CHE: {ar}")
-                            break
-                        except _SkipGroup as sg:
-                            self._log(f"Bo qua nhom va xoa khoi danh sach: {sg}")
-                            self._remove_group(url)
-                            time.sleep(5)
-                        except Exception as e:
-                            write_error_log(f"{self.name} - {url}", e)
-                            _safe_record(url, "failed", repr(e))
-                            fails = self._bump_fail(url)
-                            if fails >= MAX_FAILS_BEFORE_REMOVE:
-                                self._log(f"Loi lan {fails}/{MAX_FAILS_BEFORE_REMOVE}, xoa nhom khoi danh sach: {repr(e)}")
-                                self._remove_group(url)
-                                self._clear_fail(url)
-                            else:
-                                self._log(f"Loi tam thoi lan {fails}/{MAX_FAILS_BEFORE_REMOVE}, GIU nhom de thu lai: {repr(e)}")
-                            time.sleep(5)
-                finally:
-                    ctx.close()
-        except Exception as e:
-            write_error_log(f"{self.name}.run", e)
-            self._log(f"Loi nghiem trong trong run(), da ghi vao logs/error.log: {e}")
-
-
-def build_poster(
-    target: str,
-    root: Path,
-    shared_lock: threading.Lock,
-    limit: int | None = None,
-    content_override: str | None = None,
-    keyword: str = "",
-    groups_file: str | None = None,
-    shard: tuple[int, int] | None = None,
-) -> FacebookGroupPoster:
-    data_dir = root / "data"
-    profiles_dir = root / "profiles"
-    logs_dir = root / "logs"
-
-    delay_min = int(os.getenv("DELAY_MIN", "90"))
-    delay_max = int(os.getenv("DELAY_MAX", "240"))
-    max_images = int(os.getenv("MAX_IMAGES", "5"))
-    max_posts_per_day = int(os.getenv("MAX_POSTS_PER_DAY", "15"))
-    allow_recycle = os.getenv("ALLOW_RECYCLE", "0").strip() == "1"
-    extra = dict(
-        explicit_groups=bool(groups_file),
-        shard=shard,
-        max_posts_per_day=max_posts_per_day,
-        allow_recycle=allow_recycle,
-    )
-
-    if target == "chrome":
-        return FacebookGroupPoster(
-            name="CHROME",
-            browser_exe=os.getenv(
-                "CHROME_PATH", r"C:\Program Files\Google\Chrome\Application\chrome.exe"
-            ),
-            profile_dir=str(profiles_dir / "chrome"),
-            groups_file=groups_file or str(data_dir / "chrome" / "groups.txt"),
-            content_file=str(data_dir / "chrome" / "noidung.txt"),
-            pic_dir=str(data_dir / "chrome" / "pic"),
-            posted_file=str(data_dir / "chrome" / "da_dang.txt"),
-            log_file=str(logs_dir / "chrome.log"),
-            delay_min=delay_min,
-            delay_max=delay_max,
-            max_images=max_images,
-            limit=limit,
-            content_override=content_override,
-            file_lock=shared_lock,
-            keyword=keyword,
-            **extra,
-        )
-
-    if target == "coccoc":
-        return FacebookGroupPoster(
-            name="COCCOC",
-            browser_exe=os.getenv(
-                "COCCOC_PATH", r"C:\Program Files\CocCoc\Browser\Application\browser.exe"
-            ),
-            profile_dir=str(profiles_dir / "coccoc"),
-            groups_file=groups_file or str(data_dir / "coccoc" / "groups.txt"),
-            content_file=str(data_dir / "coccoc" / "noidung.txt"),
-            pic_dir=str(data_dir / "coccoc" / "pic"),
-            posted_file=str(data_dir / "coccoc" / "da_dang.txt"),
-            log_file=str(logs_dir / "coccoc.log"),
-            delay_min=delay_min,
-            delay_max=delay_max,
-            max_images=max_images,
-            limit=limit,
-            content_override=content_override,
-            file_lock=shared_lock,
-            keyword=keyword,
-            **extra,
-        )
-
-    raise ValueError(f"Trình duyệt không hợp lệ: {target}")
-
-
-def has_shared_source(root: Path) -> bool:
-    """True nếu có merged_groups.txt không rỗng (nguồn nhóm dùng chung cho cả hai trình duyệt)."""
-    merged = Path(root) / "merged_groups.txt"
     try:
-        return merged.exists() and any(
-            ln.strip() for ln in merged.read_text(encoding="utf-8-sig").splitlines()
-        )
-    except OSError:
+        user32 = ctypes.windll.user32
+        user32.SetProcessDPIAware()
+        rect = RECT()
+        if user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0):
+            w = int(rect.right - rect.left)
+            h = int(rect.bottom - rect.top)
+            if w >= 640 and h >= 480:
+                return int(rect.left), int(rect.top), w, h
+    except Exception:
+        pass
+
+    try:
+        user32 = ctypes.windll.user32
+        w = int(user32.GetSystemMetrics(0))
+        h = int(user32.GetSystemMetrics(1))
+        if w >= 640 and h >= 480:
+            return 0, 0, w, max(600, h - 40)
+    except Exception:
+        pass
+
+    return 0, 0, 1920, 1040
+
+
+def compute_window_rect(browser_type: str, split_mode: str):
+    wx, wy, ww, wh = get_work_area()
+    half_w = ww // 2
+
+    if split_mode == "half-left":
+        return wx, wy, half_w, wh
+    elif split_mode == "half-right":
+        return wx + half_w, wy, ww - half_w, wh
+    elif split_mode == "auto":
+        if browser_type == "chrome":
+            return wx, wy, half_w, wh
+        else:
+            return wx + half_w, wy, ww - half_w, wh
+    return None
+
+
+def build_split_args(browser_type: str, split_mode: str):
+    rect = compute_window_rect(browser_type, split_mode)
+    if not rect:
+        return []
+    x, y, w, h = rect
+    return [f"--window-position={x},{y}", f"--window-size={w},{h}"]
+
+
+def apply_window_bounds(context, page, browser_type: str, split_mode: str):
+    rect = compute_window_rect(browser_type, split_mode)
+    if not rect:
+        return
+    x, y, w, h = rect
+    try:
+        cdp = context.new_cdp_session(page)
+        info = cdp.send("Browser.getWindowForTarget")
+        window_id = info.get("windowId")
+        if window_id is not None:
+            cdp.send(
+                "Browser.setWindowBounds",
+                {
+                    "windowId": window_id,
+                    "bounds": {
+                        "left": x,
+                        "top": y,
+                        "width": w,
+                        "height": h,
+                        "windowState": "normal",
+                    },
+                },
+            )
+    except Exception:
+        pass
+
+
+def load_lines(path):
+    if not os.path.exists(path):
+        return []
+    with open(path, "r", encoding="utf-8") as f:
+        return [line.strip() for line in f if line.strip()]
+
+
+def save_lines(path, lines):
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp_path = path + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        for item in lines:
+            clean = (item or "").strip()
+            if clean:
+                f.write(clean + "\n")
+    os.replace(tmp_path, path)
+
+
+def append_line_unique(path, text):
+    clean = (text or "").strip()
+    if not clean:
+        return
+    existing = load_lines(path)
+    if clean in existing:
+        return
+    existing.append(clean)
+    save_lines(path, existing)
+
+
+def remove_group_from_file(groups_file, target_url):
+    clean_target = (target_url or "").strip()
+    if not clean_target or not os.path.exists(groups_file):
         return False
+    lines = load_lines(groups_file)
+    new_lines = [ln for ln in lines if ln != clean_target]
+    if len(new_lines) == len(lines):
+        return False
+    save_lines(groups_file, new_lines)
+    return True
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Chạy tool đăng bài nhóm Facebook")
-    parser.add_argument(
-        "--browser",
-        choices=["chrome", "coccoc", "both"],
-        default="both",
-        help="Chọn trình duyệt chạy: chrome | coccoc | both (mặc định: both)",
-    )
-    parser.add_argument(
-        "--limit",
-        type=int,
-        default=None,
-        help="Giới hạn số nhóm cần đăng trong lượt này",
-    )
-    parser.add_argument(
-        "--content",
-        type=str,
-        default=None,
-        help="Nội dung bài đăng truyền trực tiếp (nếu không truyền sẽ đọc từ file noidung.txt)",
-    )
-    parser.add_argument(
-        "--keyword",
-        type=str,
-        default="",
-        help="Từ khóa lọc nhóm trước khi đăng (vd: ăn vặt, bđs; để trống nếu không ép lọc)",
-    )
-    parser.add_argument(
-        "--groups-file",
-        type=str,
-        default=None,
-        help="File danh sách nhóm riêng (ưu tiên hơn merged_groups.txt và groups.txt)",
-    )
-    args = parser.parse_args()
+def find_existing_file(candidates):
+    for p in candidates:
+        if os.path.exists(p) and os.path.isfile(p):
+            return p
+    for base in candidates:
+        matches = glob.glob(base + ".*")
+        for m in matches:
+            if os.path.isfile(m):
+                return m
+    return None
 
-    load_dotenv(ROOT_DIR / ".env")
-    shared_lock = threading.Lock()
 
-    targets = ["chrome", "coccoc"] if args.browser == "both" else [args.browser]
-    # Chỉ chia chẵn/lẻ khi hai trình duyệt dùng CHUNG một nguồn (merged_groups.txt).
-    # Nếu mỗi trình duyệt có danh sách tay riêng (data/<tên>/groups.txt) thì giữ nguyên, không chia.
-    split = len(targets) > 1 and not args.groups_file and has_shared_source(ROOT_DIR)
-    posters = [
-        build_poster(
-            t,
-            ROOT_DIR,
-            shared_lock,
-            limit=args.limit,
-            content_override=args.content,
-            keyword=args.keyword,
-            groups_file=args.groups_file,
-            shard=(i, len(targets)) if split else None,
-        )
-        for i, t in enumerate(targets)
+def collect_imgs_in_dir(d):
+    exts = (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif")
+    if not d or not os.path.exists(d) or not os.path.isdir(d):
+        return []
+    return [
+        os.path.abspath(os.path.join(d, fn))
+        for fn in sorted(os.listdir(d))
+        if os.path.isfile(os.path.join(d, fn)) and fn.lower().endswith(exts)
     ]
 
-    if len(posters) == 1:
-        posters[0].run()
+
+def get_images(browser_type: str, max_count=3):
+    img_dirs = [
+        os.path.join(PIC_DIR, browser_type),
+        os.path.join(DATA_DIR, browser_type, "pic"),
+        PIC_DIR,
+        os.path.join(DATA_DIR, "pic"),
+    ]
+    for d in img_dirs:
+        imgs = collect_imgs_in_dir(d)
+        if imgs:
+            return imgs[:max_count], d
+    return [], PIC_DIR
+
+
+def resolve_groups_file(browser_type: str) -> str:
+    candidates = [
+        os.path.join(DATA_DIR, browser_type, "groups.txt"),
+        os.path.join(DATA_DIR, browser_type, "groups"),
+        os.path.join(DATA_DIR, f"groups_{browser_type}.txt"),
+        os.path.join(DATA_DIR, browser_type, "clean_groups.txt"),
+        os.path.join(DATA_DIR, browser_type, "clean_groups"),
+        os.path.join(DATA_DIR, f"clean_{browser_type}.txt"),
+        os.path.join(DATA_DIR, "shared", "clean_groups.txt"),
+        os.path.join(DATA_DIR, "shared", "groups.txt"),
+        os.path.join(DATA_DIR, "groups.txt"),
+        os.path.join(DATA_DIR, "groups"),
+    ]
+    for p in candidates:
+        found = find_existing_file([p])
+        if found and load_lines(found):
+            return found
+    return os.path.join(DATA_DIR, browser_type, "groups.txt")
+
+
+def resolve_da_dang_file(browser_type: str) -> str:
+    browser_dd = find_existing_file([
+        os.path.join(DATA_DIR, browser_type, "da_dang.txt"),
+        os.path.join(DATA_DIR, browser_type, "da_dang"),
+    ])
+    if browser_dd:
+        return browser_dd
+    root_dd = find_existing_file([
+        os.path.join(DATA_DIR, "da_dang.txt"),
+        os.path.join(DATA_DIR, "da_dang"),
+    ])
+    if root_dd and os.path.getsize(root_dd) > 0:
+        return root_dd
+    return os.path.join(DATA_DIR, browser_type, "da_dang.txt")
+
+
+def resolve_noidung_file(browser_type: str) -> str:
+    candidates = [
+        os.path.join(DATA_DIR, browser_type, "noidung.txt"),
+        os.path.join(DATA_DIR, browser_type, "noidung"),
+        os.path.join(DATA_DIR, "noidung.txt"),
+        os.path.join(DATA_DIR, "noidung"),
+    ]
+    for p in candidates:
+        found = find_existing_file([p])
+        if found:
+            with open(found, "r", encoding="utf-8") as f:
+                if f.read().strip():
+                    return found
+    return os.path.join(DATA_DIR, browser_type, "noidung.txt")
+
+
+def resolve_profile_dir(browser_type: str) -> str:
+    candidates = [
+        os.path.join(BASE_DIR, "profiles", browser_type),
+        os.path.join(BASE_DIR, "profiles", f"profile_{browser_type}"),
+        os.path.join(BASE_DIR, f"browser_profile_{browser_type}"),
+        os.path.join(BASE_DIR, f"{browser_type}_profile"),
+    ]
+    for p in candidates:
+        if os.path.exists(p) and os.path.isdir(p):
+            log(f"[{browser_type}] Su dung profile: {p}")
+            return p
+    default_dir = os.path.join(BASE_DIR, "profiles", browser_type)
+    os.makedirs(default_dir, exist_ok=True)
+    log(f"[{browser_type}] Tao moi profile tai: {default_dir}")
+    return default_dir
+
+
+def resolve_coccoc_exe() -> str:
+    candidates = [
+        r"C:\Program Files\CocCoc\Browser\Application\browser.exe",
+        r"C:\Program Files (x86)\CocCoc\Browser\Application\browser.exe",
+        os.path.expandvars(r"%LOCALAPPDATA%\CocCoc\Browser\Application\browser.exe"),
+    ]
+    for exe in candidates:
+        if exe and os.path.exists(exe):
+            return exe
+    return ""
+
+
+def open_browser(p, browser_type: str, profile_dir: str, login_mode: bool = False, split_mode: str = "auto"):
+    coccoc_exe = resolve_coccoc_exe()
+    launch_args = [] if login_mode else build_split_args(browser_type, split_mode)
+
+    if browser_type == "coccoc" and coccoc_exe:
+        log(f"[{browser_type}] Khoi chay Coc Coc exe: {coccoc_exe} | args={launch_args}")
+        return p.chromium.launch_persistent_context(
+            user_data_dir=profile_dir,
+            executable_path=coccoc_exe,
+            headless=False,
+            no_viewport=True,
+            args=launch_args,
+        )
     else:
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            futures = [executor.submit(p.run) for p in posters]
-            for fut in futures:
-                fut.result()
+        if browser_type == "coccoc" and not coccoc_exe:
+            log(f"[{browser_type}] Khong thay browser.exe cua Coc Coc, fallback sang Chrome.")
+        else:
+            log(f"[{browser_type}] Khoi chay Chrome... | args={launch_args}")
+        return p.chromium.launch_persistent_context(
+            user_data_dir=profile_dir,
+            channel="chrome",
+            headless=False,
+            no_viewport=True,
+            args=launch_args,
+        )
+
+
+def fill_post_text(page, dialog, content, browser_type):
+    if not content:
+        return False
+
+    locators = [
+        dialog.locator("div[role='textbox']").first,
+        dialog.locator("div[contenteditable='true']").first,
+        page.locator("div[role='dialog'] div[role='textbox']").first,
+        page.locator("div[role='textbox'][contenteditable='true']").last,
+    ]
+
+    for idx, tb in enumerate(locators):
+        try:
+            if tb.count() == 0:
+                continue
+            tb.scroll_into_view_if_needed(timeout=2500)
+            tb.click(timeout=3500)
+            page.wait_for_timeout(400)
+            page.keyboard.insert_text(content)
+            page.wait_for_timeout(800)
+
+            cur_txt = ""
+            try:
+                cur_txt = (tb.inner_text() or "").strip()
+            except Exception:
+                pass
+
+            if not cur_txt:
+                page.keyboard.type(content, delay=10)
+                page.wait_for_timeout(600)
+
+            log(f"[{browser_type}] Da nhap noi dung ({len(content)} ky tu) qua locator[{idx}].")
+            return True
+        except Exception as e:
+            log(f"[{browser_type}] Locator[{idx}] nhap chu chua duoc ({e})")
+
+    log(f"[{browser_type}] CANH BAO: Khong nhap duoc noi dung bai viet!")
+    return False
+
+
+def attach_images_safe(page, dialog, images, browser_type):
+    if not images:
+        return
+    log(f"[{browser_type}] Dang dinh kem {len(images)} anh: {[os.path.basename(x) for x in images]}")
+
+    for scope_name, loc in (("dialog", dialog.locator("input[type='file']")), ("page", page.locator("input[type='file']"))):
+        cnt = loc.count()
+        if cnt > 0:
+            for idx in range(cnt):
+                inp = loc.nth(idx)
+                try:
+                    inp.set_input_files(images, timeout=10000)
+                    page.wait_for_timeout(3500)
+                    log(f"[{browser_type}] Da nap {len(images)} anh qua {scope_name} input[{idx}].")
+                    return
+                except Exception:
+                    pass
+            ok_one = False
+            for img in images:
+                try:
+                    loc.first.set_input_files(img, timeout=8000)
+                    page.wait_for_timeout(1200)
+                    ok_one = True
+                except Exception:
+                    pass
+            if ok_one:
+                page.wait_for_timeout(2500)
+                log(f"[{browser_type}] Da nap tung anh qua {scope_name} input.")
+                return
+
+    log(f"[{browser_type}] Khong thay input[type='file'], bo qua dinh kem anh o nhom nay.")
+
+
+def _try_click_element(page, el, browser_type, label_info=""):
+    try:
+        if el.count() == 0 or not el.is_visible():
+            return False
+        aria = (el.get_attribute("aria-label") or "").strip().lower()
+        txt = (el.inner_text() or "").strip()
+        if "đăng ẩn danh" in aria or "ẩn danh" in txt.lower():
+            return False
+        aria_disabled = (el.get_attribute("aria-disabled") or "").strip().lower()
+        disabled_attr = el.get_attribute("disabled")
+        if aria_disabled == "true" or disabled_attr is not None:
+            return False
+
+        el.scroll_into_view_if_needed(timeout=2000)
+        page.wait_for_timeout(200)
+        el.click(timeout=4000)
+        log(f"[{browser_type}] Da bam nut Dang bai ({label_info}).")
+        return True
+    except Exception:
+        try:
+            box = el.bounding_box()
+            if box and box["width"] > 10 and box["height"] > 10:
+                cx = box["x"] + box["width"] / 2
+                cy = box["y"] + box["height"] / 2
+                page.mouse.click(cx, cy)
+                log(f"[{browser_type}] Da bam nut Dang bai qua toa do ({label_info}).")
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def click_submit_button(page, dialog, browser_type):
+    for attempt in range(24):
+        scopes = [
+            ("dialog aria-label='Đăng'", dialog.locator("div[role='button'][aria-label='Đăng'], button[aria-label='Đăng']")),
+            ("dialog aria-label='Post'", dialog.locator("div[role='button'][aria-label='Post'], button[aria-label='Post']")),
+            ("dialog exact text Đăng/Post", dialog.locator("div[role='button'], button")),
+            ("page aria-label='Đăng'", page.locator("div[role='button'][aria-label='Đăng'], button[aria-label='Đăng']")),
+            ("page aria-label='Post'", page.locator("div[role='button'][aria-label='Post'], button[aria-label='Post']")),
+        ]
+
+        for sc_name, loc in scopes:
+            try:
+                cnt = loc.count()
+                if cnt == 0:
+                    continue
+                for i in range(cnt - 1, -1, -1):
+                    el = loc.nth(i)
+                    if "exact text" in sc_name:
+                        txt = (el.inner_text() or "").strip()
+                        if txt not in ("Đăng", "Post"):
+                            continue
+                    if _try_click_element(page, el, browser_type, f"{sc_name}[{i}]"):
+                        return True
+            except Exception:
+                pass
+
+        try:
+            all_btns = dialog.locator("div[role='button'], button").all()
+            for b in reversed(all_btns):
+                txt = (b.inner_text() or "").strip()
+                if txt in ("Đăng", "Post") and _try_click_element(page, b, browser_type, "dialog-reversed"):
+                    return True
+        except Exception:
+            pass
+
+        page.wait_for_timeout(500)
+
+    log(f"[{browser_type}] Nut Dang chua sang hoac khong bam duoc sau 12s (kiem tra trang thai nut/nhom).")
+    return False
+
+
+def navigate_group_resilient(page, url, browser_type):
+    last_err = None
+    for wait_mode in ("domcontentloaded", "commit"):
+        try:
+            page.goto(url, wait_until=wait_mode, timeout=60000)
+            return True, None
+        except Exception as e:
+            last_err = e
+            log(f"[{browser_type}] Thu lai mo trang ({wait_mode}) sau canh bao: {url}")
+            page.wait_for_timeout(1500)
+
+    if "/groups/" in (page.url or ""):
+        return True, None
+    return False, last_err
+
+
+def run_login(browser_type: str):
+    profile_dir = resolve_profile_dir(browser_type)
+    with sync_playwright() as p:
+        context = open_browser(p, browser_type, profile_dir, login_mode=True)
+        page = context.pages[0] if context.pages else context.new_page()
+        page.goto("https://www.facebook.com/", wait_until="domcontentloaded", timeout=60000)
+        log("\n=======================================================")
+        log(f"[{browser_type}] Trinh duyet da mo Facebook.")
+        log("Hay dang nhap tai khoan Facebook cua ban tren trinh duyet.")
+        log("Trang se DUNG YEN, khong tu dong chuyen trang.")
+        log("=======================================================")
+        input(">>> Sau khi dang nhap xong, nhan ENTER tai day de luu & dong: ")
+        context.close()
+
+
+def run_poster(
+    browser_type: str,
+    split_mode: str = "auto",
+    min_delay: int = DEFAULT_MIN_DELAY,
+    max_delay: int = DEFAULT_MAX_DELAY,
+    batch_size: int = DEFAULT_BATCH_SIZE,
+    batch_rest: int = DEFAULT_BATCH_REST,
+):
+    min_delay = max(5, int(min_delay))
+    max_delay = max(min_delay, int(max_delay))
+    batch_size = max(1, int(batch_size))
+    batch_rest = max(10, int(batch_rest))
+
+    groups_file = resolve_groups_file(browser_type)
+    da_dang_file = resolve_da_dang_file(browser_type)
+    noidung_file = resolve_noidung_file(browser_type)
+
+    groups = load_lines(groups_file)
+    da_dang = set(load_lines(da_dang_file))
+
+    content = ""
+    if os.path.exists(noidung_file):
+        with open(noidung_file, "r", encoding="utf-8") as f:
+            content = f.read().strip()
+
+    images, pic_used = get_images(browser_type, 3)
+
+    log(f"[{browser_type}] File nhom: {groups_file} ({len(groups)} link)")
+    log(f"[{browser_type}] File noi dung: {noidung_file} ({len(content)} ky tu)")
+    log(f"[{browser_type}] File da dang: {da_dang_file} ({len(da_dang)} link)")
+    log(f"[{browser_type}] Thu muc anh: {pic_used} -> {len(images)} anh")
+    log(
+        f"[{browser_type}] Cau hinh an toan: nghi {min_delay}-{max_delay}s/bai | nghi {batch_rest}s sau moi {batch_size} bai"
+    )
+
+    if not groups or not content:
+        log(f"[{browser_type}] Thieu danh sach nhom ({groups_file}) hoac noi dung ({noidung_file}).")
+        return
+
+    profile_dir = resolve_profile_dir(browser_type)
+
+    with sync_playwright() as p:
+        context = open_browser(p, browser_type, profile_dir, login_mode=False, split_mode=split_mode)
+        page = context.pages[0] if context.pages else context.new_page()
+        apply_window_bounds(context, page, browser_type, split_mode)
+
+        try:
+            page.goto("https://www.facebook.com/", wait_until="domcontentloaded", timeout=60000)
+        except Exception as e:
+            log(f"[{browser_type}] Canh bao khi mo trang chu FB: {e}")
+
+        page.wait_for_timeout(3000)
+        if "login" in (page.url or "").lower() or page.locator("input[name='email']").count() > 0:
+            log(f"\n[{browser_type}] PHAT HIEN CHUA DANG NHAP FACEBOOK!")
+            input(">>> Hay dang nhap xong tren trinh duyet roi nhan ENTER de bat dau dang bai: ")
+
+        posted_count = 0
+        for url in list(groups):
+            da_dang = set(load_lines(da_dang_file))
+            if url in da_dang:
+                log(f"[{browser_type}] Bo qua (da ghi trong da_dang.txt): {url}")
+                continue
+
+            log(f"[{browser_type}] Dang mo: {url}")
+            try:
+                ok, nav_err = navigate_group_resilient(page, url, browser_type)
+                if not ok:
+                    log(f"[{browser_type}] Loi tai {url}: {nav_err}")
+                    continue
+
+                post_btn = None
+                for _ in range(10):
+                    b1 = page.locator("div[role='button']:has-text('Bạn viết gì đi')").first
+                    b2 = page.locator("div[role='button']:has-text('Write something')").first
+                    if b1.count() > 0:
+                        post_btn = b1
+                        break
+                    if b2.count() > 0:
+                        post_btn = b2
+                        break
+                    page.wait_for_timeout(1000)
+
+                apply_window_bounds(context, page, browser_type, split_mode)
+
+                if post_btn is None or post_btn.count() == 0:
+                    removed = remove_group_from_file(groups_file, url)
+                    if removed:
+                        log(f"[{browser_type}] Bo qua & DA XOA nhom cho/khong co nut dang khoi {groups_file}: {url}")
+                    else:
+                        log(f"[{browser_type}] Bo qua (khong co nut dang / nhom cho): {url}")
+                    continue
+
+                post_btn.click()
+                page.wait_for_timeout(1800)
+
+                dialog = page.locator("div[role='dialog']").first
+                fill_post_text(page, dialog, content, browser_type)
+                attach_images_safe(page, dialog, images, browser_type)
+
+                if click_submit_button(page, dialog, browser_type):
+                    page.wait_for_timeout(4500)
+                    append_line_unique(da_dang_file, url)
+                    da_dang.add(url)
+                    posted_count += 1
+                    log(f"[{browser_type}] Da dang thanh cong ({posted_count}): {url}")
+
+                    if posted_count % batch_size == 0:
+                        log(f"[{browser_type}] Nghi {batch_rest}s sau {batch_size} bai...")
+                        time.sleep(batch_rest)
+                    else:
+                        wait_s = random.randint(min_delay, max_delay)
+                        log(f"[{browser_type}] Cho {wait_s}s truoc khi sang nhom tiep theo...")
+                        time.sleep(wait_s)
+            except Exception as e:
+                log(f"[{browser_type}] Loi tai {url}: {e}")
+
+        context.close()
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except Exception as e:
-        write_error_log("fb_poster_main", e)
-        print(f"[fb_poster] Đã ghi lỗi vào {ERROR_LOG}: {e}")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--browser", choices=["chrome", "coccoc"], default="chrome")
+    parser.add_argument("--login", action="store_true", help="Mo Facebook va dung yen de dang nhap lan dau")
+    parser.add_argument("--split", choices=["auto", "half-left", "half-right", "none"], default="auto")
+    parser.add_argument("--min-delay", type=int, default=DEFAULT_MIN_DELAY, help="Giay nghi toi thieu giua 2 bai")
+    parser.add_argument("--max-delay", type=int, default=DEFAULT_MAX_DELAY, help="Giay nghi toi da giua 2 bai")
+    parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE, help="So bai truoc khi nghi dai")
+    parser.add_argument("--batch-rest", type=int, default=DEFAULT_BATCH_REST, help="So giay nghi dai")
+    args = parser.parse_args()
+    if args.login:
+        run_login(args.browser)
+    else:
+        run_poster(
+            args.browser,
+            args.split,
+            min_delay=args.min_delay,
+            max_delay=args.max_delay,
+            batch_size=args.batch_size,
+            batch_rest=args.batch_rest,
+        )
